@@ -26,6 +26,30 @@ from cellcharter._utils import silence_lightning
 logger = logging.getLogger(__name__)
 
 
+def _fowlkes_mallows_score(labels_true, labels_pred) -> float:
+    """Return :func:`sklearn.metrics.fowlkes_mallows_score`, faster for small non-negative integer labels.
+
+    The contingency table is counted with :func:`numpy.bincount` instead of sklearn's :func:`numpy.unique`-based table.
+    The integers ``tk``, ``pk`` and ``qk`` and the final formula are sklearn's, so the score is the same float.
+    Other inputs are passed to sklearn.
+    """
+    a = np.asarray(labels_true)
+    b = np.asarray(labels_pred)
+    if a.ndim != 1 or a.shape != b.shape or a.size == 0 or a.dtype.kind not in "iu" or b.dtype.kind not in "iu":
+        return fowlkes_mallows_score(labels_true, labels_pred)
+    n_true, n_pred = int(a.max()) + 1, int(b.max()) + 1
+    if a.min() < 0 or b.min() < 0 or n_true * n_pred > max(a.size, 2**20):
+        return fowlkes_mallows_score(labels_true, labels_pred)
+    a = a.astype(np.int64, copy=False)
+    b = b.astype(np.int64, copy=False)
+    n = a.size
+    c = np.bincount(a * n_pred + b, minlength=n_true * n_pred)
+    tk = np.dot(c, c) - n
+    pk = np.sum(np.bincount(b, minlength=n_pred) ** 2) - n
+    qk = np.sum(np.bincount(a, minlength=n_true) ** 2) - n
+    return float(np.sqrt(tk / pk) * np.sqrt(tk / qk)) if tk != 0.0 else 0.0
+
+
 class ClusterAutoK:
     """
     Identify the best candidates for the number of clusters.
@@ -137,6 +161,9 @@ class ClusterAutoK:
         # Stability between K and K+1, for each K such that both K and K+1 are fitted
         pair_stability = defaultdict(list)
         previous_stability = None
+        similarity = self.similarity_function
+        if similarity is fowlkes_mallows_score:
+            similarity = _fowlkes_mallows_score
         for i in range(self.max_runs):
             print(f"Iteration {i + 1}/{self.max_runs}")
             new_labels = {}
@@ -155,7 +182,7 @@ class ClusterAutoK:
                 with concurrent.futures.ThreadPoolExecutor() as executor:
                     for k in pair_ks:
                         pairs = [(new_labels[k], previous_labels) for previous_labels in self.labels[k + 1]]
-                        pair_stability[k].extend(executor.map(lambda x: self.similarity_function(*x), pairs))
+                        pair_stability[k].extend(executor.map(lambda x: similarity(*x), pairs))
 
                 if previous_stability is not None:
                     stability_change = mean_absolute_percentage_error(
