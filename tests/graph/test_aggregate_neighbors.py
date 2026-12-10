@@ -90,6 +90,7 @@ class TestAggregateNeighbors:
         assert type(result) is type(expected)
         assert result.dtype == expected.dtype
         assert result.has_canonical_format
+        expected.sort_indices()  # the LIL reference can leave a row's diagonal entry last
         np.testing.assert_array_equal(result.indptr, expected.indptr)
         np.testing.assert_array_equal(result.indices, expected.indices)
         np.testing.assert_array_equal(result.data, expected.data)
