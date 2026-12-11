@@ -7,8 +7,10 @@ import pytest
 import scipy.sparse as sps
 import squidpy as sq
 from sklearn.datasets import make_blobs
+from sklearn.metrics import fowlkes_mallows_score
 
 import cellcharter as cc
+from cellcharter.tl._autok import _fowlkes_mallows_score
 
 
 class TestClusterAutoK:
@@ -155,3 +157,21 @@ class TestClusterAutoK:
             np.testing.assert_array_equal(
                 loaded.predict(adata, use_rep="X_rep", k=k), autok.predict(adata, use_rep="X_rep", k=k)
             )
+
+    @pytest.mark.parametrize(
+        ("labels_true", "labels_pred"),
+        [
+            (np.random.default_rng(0).integers(0, 8, 1000), np.random.default_rng(1).integers(0, 9, 1000)),
+            (np.random.default_rng(2).integers(0, 5, 1000), np.random.default_rng(2).integers(0, 5, 1000)),
+            (np.zeros(100, dtype=int), np.random.default_rng(3).integers(0, 5, 100)),
+            (np.arange(100), np.arange(100)[::-1]),
+            (np.array([3, 3, 7, 7, 1]), np.array([0, 0, 0, 2, 2], dtype=np.uint8)),
+            (np.array([-1, -1, 2, 2]), np.array([0, 1, 0, 1])),
+            (np.array([0, 10**9, 10**9]), np.array([0, 1, 1])),
+            (np.array(["a", "a", "b"]), np.array(["x", "y", "y"])),
+            ([0, 1, 1], [1, 1, 0]),
+        ],
+    )
+    def test_fowlkes_mallows_matches_sklearn(self, labels_true, labels_pred):
+        """The default stability score is sklearn's, to the last bit."""
+        assert _fowlkes_mallows_score(labels_true, labels_pred) == fowlkes_mallows_score(labels_true, labels_pred)
