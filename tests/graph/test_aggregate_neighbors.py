@@ -1,9 +1,13 @@
+import warnings
+
 import numpy as np
+import pytest
 import scipy.sparse as sps
 import squidpy as sq
 from anndata import AnnData
 
 from cellcharter.gr import aggregate_neighbors
+from cellcharter.gr._aggr import _setdiag
 
 
 class TestAggregateNeighbors:
@@ -65,3 +69,39 @@ class TestAggregateNeighbors:
         aggregate_neighbors(adata, n_layers=3, aggregations=["mean"], out_key="X_list")
 
         assert (adata.obsm["X_str"] != adata.obsm["X_list"]).nnz == 0
+
+    @pytest.mark.parametrize("container", [sps.csr_matrix, sps.csc_matrix, sps.csr_array])
+    @pytest.mark.parametrize("value", [0, 1])
+    @pytest.mark.parametrize("dtype", [bool, np.float32])
+    @pytest.mark.parametrize("shape", [(50, 50), (40, 60)])
+    def test_setdiag_matches_lil(self, container, value, dtype, shape):
+        rng = np.random.default_rng(0)
+        dense = (rng.random(shape) < 0.1).astype(dtype)
+        diag = np.arange(0, min(shape), 3)
+        dense[diag, diag] = 1
+        array = container(dense)
+        array.data[0] = 0  # an explicitly stored zero
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", sps.SparseEfficiencyWarning)
+            expected = _setdiag_lil(array.copy(), value)
+        result = _setdiag(array, value)
+
+        assert type(result) is type(expected)
+        assert result.dtype == expected.dtype
+        assert result.has_canonical_format
+        expected.sort_indices()  # the LIL reference can leave a row's diagonal entry last
+        np.testing.assert_array_equal(result.indptr, expected.indptr)
+        np.testing.assert_array_equal(result.indices, expected.indices)
+        np.testing.assert_array_equal(result.data, expected.data)
+
+
+def _setdiag_lil(array, value):
+    """Reference: the LIL implementation of `_setdiag` up to cellcharter 0.3.9."""
+    if isinstance(array, sps.csr_matrix):
+        array = array.tolil()
+    array.setdiag(value)
+    array = array.tocsr()
+    if value == 0:
+        array.eliminate_zeros()
+    return array

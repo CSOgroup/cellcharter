@@ -60,10 +60,16 @@ def _normalize(adj):
 
 
 def _setdiag(array, value):
-    if isinstance(array, sps.csr_matrix):
-        array = array.tolil()
-    array.setdiag(value)
-    array = array.tocsr()
+    # Same matrix as `array.tolil().setdiag(value)` then `.tocsr()`, built from COO in one step:
+    # LIL sets the diagonal item by item in Python, which is slow on large graphs.
+    csr = sps.csr_array if isinstance(array, sps.sparray) else sps.csr_matrix
+    coo = array.tocoo()
+    off_diag = coo.row != coo.col
+    n = min(array.shape)
+    rows = np.concatenate([coo.row[off_diag], np.arange(n, dtype=coo.row.dtype)])
+    cols = np.concatenate([coo.col[off_diag], np.arange(n, dtype=coo.col.dtype)])
+    data = np.concatenate([coo.data[off_diag], np.full(n, value, dtype=array.dtype)])
+    array = csr((data, (rows, cols)), shape=array.shape, dtype=array.dtype)
     if value == 0:
         array.eliminate_zeros()
     return array
