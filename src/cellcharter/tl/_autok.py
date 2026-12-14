@@ -165,7 +165,9 @@ class ClusterAutoK:
         if issubclass(self.model_class, TorchGaussianMixture) and not sps.issparse(X):
             probe = self.model_class(n_clusters=fit_n_clusters[0], random_state=run_seeds[0], **self.model_params)
             runtime = probe.runtime_config(default_max_epochs=100)
-            if runtime.world_size == 1 and not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+            if runtime.world_size == 1 and not (
+                torch.distributed.is_available() and torch.distributed.is_initialized()
+            ):
                 fit_X = PreparedData.from_array(X, device=runtime.device_for_rank(0), dtype=runtime.dtype)
 
         # Stability between K and K+1, for each K such that both K and K+1 are fitted
