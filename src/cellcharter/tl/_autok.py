@@ -82,12 +82,10 @@ class ClusterAutoK:
     >>> cc.gr.remove_long_links(adata)
     >>> cc.gr.aggregate_neighbors(adata, n_layers=3)
     >>> model_params = {
-            'random_state': 42,
-            'trainer_params': {
-                'accelerator':'cpu',
-                'enable_progress_bar': False
-            },
-        }
+    ...     "random_state": 42,
+    ...     "accelerator": "cpu",  # or "gpu", "cuda:1", "mps"
+    ...     "enable_progress_bar": False,
+    ... }
     >>> models = cc.tl.ClusterAutoK(
     ...     n_clusters=(2, 10), model_class=cc.tl.GaussianMixture, model_params=model_params, max_runs=5
     ... )

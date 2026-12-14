@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning][].
 
 ## [Unreleased]
 
-### Added
+## [0.4.0] - 2026-12-14
 
-- Basic tool, preprocessing and plotting functions
+### Changed
+
+- Require TorchGMM 0.2, which replaces PyTorch Lightning with a pure-PyTorch engine. PyTorch Lightning is no longer a dependency ([#140](https://github.com/CSOgroup/cellcharter/pull/140), [#141](https://github.com/CSOgroup/cellcharter/pull/141)).
+- `cc.tl.GaussianMixture` and `cc.tl.Cluster` accept the runtime options `accelerator`, `devices`, `max_epochs`, `precision`, `strategy` and `enable_progress_bar` directly. `trainer_params` is still supported; direct keyword arguments take precedence.
+- `cc.tl.ClusterAutoK` prepares the data once on the target device and reuses it across all fits and runs, without copying the input on CPU ([#140](https://github.com/CSOgroup/cellcharter/pull/140), [#141](https://github.com/CSOgroup/cellcharter/pull/141)).
+
+### Fixed
+
+- Fitting with `random_state` no longer changes the random number generator state of CPU or GPU devices not used for the fit ([#142](https://github.com/CSOgroup/cellcharter/pull/142)).
