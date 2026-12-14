@@ -66,6 +66,8 @@ CellCharter is able to automatically identify spatial domains and offers a suite
 
 Since CellCharter 0.3.0, we moved the implementation of the Gaussian Mixture Model (GMM) from [PyCave](https://github.com/borchero/pycave), not maintained anymore, to [TorchGMM](https://github.com/CSOgroup/torchgmm), a fork of PyCave maintained by the CSOgroup. This change allows us to have a more stable and maintained implementation of GMM that is compatible with the most recent versions of PyTorch.
 
+Since CellCharter 0.4.0, CellCharter uses TorchGMM 0.2, which runs on plain PyTorch without PyTorch Lightning. Hardware options are passed directly to the clustering models (e.g. `cc.tl.Cluster(n_clusters=10, accelerator="gpu", devices=1)`), and `ClusterAutoK` moves the data to the GPU once and reuses it across all fits, making it considerably faster. The previous `trainer_params` dictionary is still accepted.
+
 ## Getting started
 
 Please refer to the [documentation][link-docs]. In particular, the
