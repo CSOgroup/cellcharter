@@ -145,16 +145,35 @@ class GaussianMixture(TorchGaussianMixture):
         if isinstance(seed, np.random.RandomState):
             seed = int(seed.randint(np.iinfo(np.int32).max))
 
-        # torchgmm does not accept a seed, so we seed the global RNGs used during fitting (e.g. by the K-means
-        # initialization), restoring their state afterwards to avoid side effects.
+        # torchgmm does not accept a seed, so we seed only the RNGs protected by the fork (CPU and the
+        # selected accelerator devices), restoring their state afterwards to avoid side effects on other devices.
         runtime = self.runtime_config(default_max_epochs=100)
-        fork_devices = [d for d in runtime.device_ids if d is not None] if runtime.device_type == "cuda" else []
+        if runtime.device_type == "cuda":
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                dev = runtime.device_for_external_rank()
+                fork_devices = [dev.index] if dev.index is not None else []
+            else:
+                fork_devices = [d for d in runtime.device_ids if d is not None]
+            fork_device_type = "cuda"
+        elif runtime.device_type == "mps":
+            fork_devices = [0]
+            fork_device_type = "mps"
+        else:
+            fork_devices = []
+            fork_device_type = "cuda"
+
         python_state, numpy_state = random.getstate(), np.random.get_state()
         try:
-            with torch.random.fork_rng(devices=fork_devices):
+            with torch.random.fork_rng(devices=fork_devices, device_type=fork_device_type):
                 random.seed(seed)
                 np.random.seed(seed % 2**32)
-                torch.manual_seed(seed)
+                torch.default_generator.manual_seed(seed)
+                if runtime.device_type == "cuda":
+                    for device_id in fork_devices:
+                        with torch.cuda.device(device_id):
+                            torch.cuda.manual_seed(seed)
+                elif runtime.device_type == "mps":
+                    torch.mps.manual_seed(seed)
                 return self._fit(data)
         finally:
             random.setstate(python_state)
