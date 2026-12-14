@@ -205,3 +205,5 @@ class TestClusterAutoK:
         first = seen[0][1]
         assert isinstance(first, PreparedData)
         assert all(data is first for _, data in seen)
+        # On CPU, the prepared data borrows the float32 representation instead of copying it.
+        assert np.shares_memory(first.tensor.numpy(), adata.obsm["X_rep"])
