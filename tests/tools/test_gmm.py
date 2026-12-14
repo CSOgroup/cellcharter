@@ -1,3 +1,4 @@
+import dataclasses
 import random
 
 import numpy as np
@@ -137,3 +138,21 @@ class TestGaussianMixture:
         )
         gmm.fit(X)
         assert draw() == expected
+
+    def test_random_state_mps_fit_restores_mps_rng(self, monkeypatch):
+        """MPS RNG state is saved and restored without device arguments (supported by all Torch versions)."""
+        X = self._data()
+        calls = []
+        state = torch.tensor([1, 2, 3], dtype=torch.uint8)
+
+        monkeypatch.setattr(torch.mps, "get_rng_state", lambda: calls.append("get") or state)
+        monkeypatch.setattr(torch.mps, "set_rng_state", lambda new_state: calls.append(("set", new_state)))
+        monkeypatch.setattr(torch.mps, "manual_seed", lambda seed: calls.append(("seed", seed)))
+
+        gmm = cc.tl.GaussianMixture(n_clusters=2, random_state=0, max_epochs=2, enable_progress_bar=False)
+        runtime = dataclasses.replace(gmm.runtime_config(default_max_epochs=100), device_type="mps")
+        monkeypatch.setattr(type(gmm), "runtime_config", lambda self, **kwargs: runtime)
+        monkeypatch.setattr(type(gmm), "_fit", lambda self, data: self)
+        gmm.fit(X)
+
+        assert calls == ["get", ("seed", 0), ("set", state)]
