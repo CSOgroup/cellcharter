@@ -168,7 +168,9 @@ class ClusterAutoK:
             if runtime.world_size == 1 and not (
                 torch.distributed.is_available() and torch.distributed.is_initialized()
             ):
-                fit_X = PreparedData.from_array(X, device=runtime.device_for_rank(0), dtype=runtime.dtype)
+                # X is not modified while fitting and fit_X does not outlive this call, so borrow its
+                # storage instead of holding a second full-size copy on the host.
+                fit_X = PreparedData.from_array(X, device=runtime.device_for_rank(0), dtype=runtime.dtype, copy=False)
 
         # Stability between K and K+1, for each K such that both K and K+1 are fitted
         pair_stability = defaultdict(list)
