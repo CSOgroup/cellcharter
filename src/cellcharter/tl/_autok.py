@@ -15,13 +15,16 @@ from typing import Any
 import anndata as ad
 import numpy as np
 import pandas as pd
+import scipy.sparse as sps
+import torch
 from scipy.signal import find_peaks
 from sklearn.metrics import fowlkes_mallows_score, mean_absolute_percentage_error
+from torchgmm.base.data import PreparedData
 from torchgmm.base.utils.path import PathType
+from torchgmm.bayes import GaussianMixture as TorchGaussianMixture
 from tqdm.auto import tqdm
 
 import cellcharter as cc
-from cellcharter._utils import silence_lightning
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +161,15 @@ class ClusterAutoK:
         self.model_params["trainer_params"] = {"enable_progress_bar": False, **trainer_params}
 
         fit_n_clusters = self._fit_n_clusters
+        fit_X = X
+        if issubclass(self.model_class, TorchGaussianMixture) and not sps.issparse(X):
+            probe = self.model_class(n_clusters=fit_n_clusters[0], random_state=run_seeds[0], **self.model_params)
+            runtime = probe.runtime_config(default_max_epochs=100)
+            if runtime.world_size == 1 and not (
+                torch.distributed.is_available() and torch.distributed.is_initialized()
+            ):
+                fit_X = PreparedData.from_array(X, device=runtime.device_for_rank(0), dtype=runtime.dtype)
+
         # Stability between K and K+1, for each K such that both K and K+1 are fitted
         pair_stability = defaultdict(list)
         previous_stability = None
@@ -169,10 +181,9 @@ class ClusterAutoK:
             new_labels = {}
 
             for k in tqdm(fit_n_clusters, disable=(len(fit_n_clusters) == 1)):
-                with silence_lightning():
-                    clustering = self.model_class(n_clusters=k, random_state=run_seeds[i], **self.model_params)
-                    clustering.fit(X)
-                    new_labels[k] = clustering.predict(X)
+                clustering = self.model_class(n_clusters=k, random_state=run_seeds[i], **self.model_params)
+                clustering.fit(fit_X)
+                new_labels[k] = clustering.predict(fit_X)
 
                 if (k not in self.best_models.keys()) or (clustering.nll_ < self.best_models[k].nll_):
                     self.best_models[k] = clustering

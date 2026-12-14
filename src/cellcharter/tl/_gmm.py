@@ -2,32 +2,25 @@ from __future__ import annotations
 
 import logging
 import random
-from typing import cast
+from typing import Any
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 import scipy.sparse as sps
 import torch
-from pytorch_lightning import Trainer
-from torchgmm.base.data import (
-    DataLoader,
-    TensorLike,
-    collate_tensor,
-    dataset_from_tensors,
-)
+from torchgmm.base.data import PreparedData, TensorLike
 from torchgmm.bayes import GaussianMixture as TorchGaussianMixture
-from torchgmm.bayes.gmm.lightning_module import GaussianMixtureLightningModule
 from torchgmm.bayes.gmm.model import GaussianMixtureModel
 
-from cellcharter._utils import AnyRandom, silence_lightning
+from cellcharter._utils import AnyRandom
 
 logger = logging.getLogger(__name__)
 
 
 class GaussianMixture(TorchGaussianMixture):
     """
-    Adapted version of GaussianMixture clustering model from the `torchgmm <https://github.com/marcovarrone/torchgmm/>`_ library.
+    Adapted version of GaussianMixture clustering model from the `torchgmm <https://github.com/CSOgroup/torchgmm/>`_ library.
 
     Parameters
     ----------
@@ -48,15 +41,30 @@ class GaussianMixture(TorchGaussianMixture):
     covariance_regularization
         A small value which is added to the diagonal of the
         covariance matrix to ensure that it is positive semi-definite.
-    batch_size: The batch size to use when fitting the model. If not provided, the full
-        data will be used as a single batch. Set this if the full data does not fit into
-        memory.
+    batch_size
+        The batch size to use when fitting the model. If not provided, the full
+        data will be used as a single batch when it fits on the target device. Set this
+        if the full data does not fit into memory.
+    max_epochs
+        Maximum number of EM iterations (default: ``100``).
+    accelerator
+        Target device selector: ``"auto"``, ``"cpu"``, ``"gpu"`` / ``"cuda"``,
+        ``"cuda:<index>"``, ``"mps"``, or a :class:`torch.device`.
+    devices
+        Device selection: ``"auto"``, ``1``, a positive integer count for local DDP,
+        ``-1`` / ``"all"`` for all visible CUDA devices, or a list of CUDA device indices.
+    precision
+        Floating-point precision: ``32`` / ``"32"`` / ``"32-true"`` / ``torch.float32`` or
+        ``64`` / ``"64"`` / ``"64-true"`` / ``torch.float64``.
+    strategy
+        Distributed launch strategy when ``devices > 1``: ``"auto"``, ``"ddp"``,
+        ``"ddp_spawn"``, or ``"ddp_fork"``.
+    enable_progress_bar
+        Whether to show a ``tqdm`` progress bar during fitting.
     trainer_params
-        Initialization parameters to use when initializing a PyTorch Lightning
-        trainer. By default, it disables various stdout logs unless TorchGMM is configured to
-        do verbose logging. Checkpointing and logging are disabled regardless of the log
-        level. This estimator further sets the following overridable defaults:
-        - ``max_epochs=100``.
+        Optional legacy dictionary of execution parameters (``accelerator``, ``devices``,
+        ``max_epochs``, ``precision``, ``strategy``, ``enable_progress_bar``). Direct
+        keyword arguments take precedence over entries in ``trainer_params``.
     random_state
         Initialization seed. Since ``torchgmm`` relies on the global Python, NumPy and PyTorch random number
         generators, they are seeded during ``fit`` and restored afterwards. Seeded fits are therefore not
@@ -79,11 +87,17 @@ class GaussianMixture(TorchGaussianMixture):
         *,
         covariance_type: str = "full",
         init_strategy: str = "kmeans",
-        init_means: torch.Tensor = None,
+        init_means: torch.Tensor | None = None,
         convergence_tolerance: float = 0.001,
         covariance_regularization: float = 1e-06,
-        batch_size: int = None,
-        trainer_params: dict = None,
+        batch_size: int | None = None,
+        max_epochs: int | None = None,
+        accelerator: str | torch.device | None = None,
+        devices: int | list[int] | str | None = None,
+        precision: int | str | torch.dtype | None = None,
+        strategy: str | None = None,
+        enable_progress_bar: bool | None = None,
+        trainer_params: dict[str, Any] | None = None,
         random_state: AnyRandom = 0,
     ):
         super().__init__(
@@ -94,12 +108,18 @@ class GaussianMixture(TorchGaussianMixture):
             convergence_tolerance=convergence_tolerance,
             covariance_regularization=covariance_regularization,
             batch_size=batch_size,
+            max_epochs=max_epochs,
+            accelerator=accelerator,
+            devices=devices,
+            precision=precision,
+            strategy=strategy,
+            enable_progress_bar=enable_progress_bar,
             trainer_params=trainer_params,
         )
         self.n_clusters = n_clusters
         self.random_state = random_state
 
-    def fit(self, data: TensorLike) -> GaussianMixture:
+    def fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
         """
         Fits the Gaussian mixture on the provided data, estimating component priors, means and covariances. Parameters are estimated using the EM algorithm.
 
@@ -116,21 +136,22 @@ class GaussianMixture(TorchGaussianMixture):
             raise ValueError(
                 "Sparse data is not supported. You may have forgotten to reduce the dimensionality of the data. Otherwise, please convert the data to a dense format."
             )
-        with silence_lightning():
-            if self.random_state is None:
-                return self._fit(data)
-            return self._seeded_fit(data)
+        if self.random_state is None:
+            return self._fit(data)
+        return self._seeded_fit(data)
 
-    def _seeded_fit(self, data) -> GaussianMixture:
+    def _seeded_fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
         seed = self.random_state
         if isinstance(seed, np.random.RandomState):
             seed = int(seed.randint(np.iinfo(np.int32).max))
 
         # torchgmm does not accept a seed, so we seed the global RNGs used during fitting (e.g. by the K-means
         # initialization), restoring their state afterwards to avoid side effects.
+        runtime = self.runtime_config(default_max_epochs=100)
+        fork_devices = [d for d in runtime.device_ids if d is not None] if runtime.device_type == "cuda" else []
         python_state, numpy_state = random.getstate(), np.random.get_state()
         try:
-            with torch.random.fork_rng():
+            with torch.random.fork_rng(devices=fork_devices):
                 random.seed(seed)
                 np.random.seed(seed % 2**32)
                 torch.manual_seed(seed)
@@ -139,7 +160,7 @@ class GaussianMixture(TorchGaussianMixture):
             random.setstate(python_state)
             np.random.set_state(numpy_state)
 
-    def _fit(self, data) -> GaussianMixture:
+    def _fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
         try:
             return super().fit(data)
         except torch._C._LinAlgError as e:
@@ -154,7 +175,7 @@ class GaussianMixture(TorchGaussianMixture):
                 )
                 return self._fit(data)
 
-    def predict(self, data: TensorLike) -> torch.Tensor:
+    def predict(self, data: TensorLike | PreparedData) -> np.ndarray:
         """
         Computes the most likely components for each of the provided datapoints.
 
@@ -165,80 +186,13 @@ class GaussianMixture(TorchGaussianMixture):
 
         Returns
         -------
-            A tensor of shape ``[num_datapoints]`` with the indices of the most likely components.
+            A NumPy array of shape ``[num_datapoints]`` with the indices of the most likely components.
         Note
         ----------
             Use :func:`predict_proba` to obtain probabilities for each component instead of the
             most likely component only.
-        Attention
-        ----------
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
         """
-        with silence_lightning():
-            return super().predict(data).numpy()
-
-    def predict_proba(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes a distribution over the components for each of the provided datapoints.
-
-        Parameters
-        ----------
-        data
-            The datapoints for which to compute the component assignment probabilities.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints, num_components]`` with the assignment
-            probabilities for each component and datapoint. Note that each row of the vector sums
-            to 1, i.e. the returned tensor provides a proper distribution over the components for
-            each datapoint.
-        Attention
-        ----------
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        trainer_params = self.trainer_params.copy()
-        trainer_params["logger"] = False
-        with silence_lightning():
-            result = Trainer(**trainer_params).predict(GaussianMixtureLightningModule(self.model_), loader)
-        return torch.cat([x[0] for x in cast(list[tuple[torch.Tensor, torch.Tensor]], result)])
-
-    def score_samples(self, data: TensorLike) -> torch.Tensor:
-        """
-        Computes the negative log-likelihood (NLL) of each of the provided datapoints.
-
-        Parameters
-        ----------
-        data
-            The datapoints for which to compute the NLL.
-
-        Returns
-        -------
-            A tensor of shape ``[num_datapoints]`` with the NLL for each datapoint.
-        Attention
-        ----------
-            When calling this function in a multi-process environment, each process receives only
-            a subset of the predictions. If you want to aggregate predictions, make sure to gather
-            the values returned from this method.
-        """
-        loader = DataLoader(
-            dataset_from_tensors(data),
-            batch_size=self.batch_size or len(data),
-            collate_fn=collate_tensor,
-        )
-        trainer_params = self.trainer_params.copy()
-        trainer_params["logger"] = False
-        with silence_lightning():
-            result = Trainer(**trainer_params).predict(GaussianMixtureLightningModule(self.model_), loader)
-        return torch.stack([x[1] for x in cast(list[tuple[torch.Tensor, torch.Tensor]], result)])
+        return super().predict(data).cpu().numpy()
 
 
 class Cluster(GaussianMixture):
@@ -264,15 +218,30 @@ class Cluster(GaussianMixture):
     covariance_regularization
         A small value which is added to the diagonal of the
         covariance matrix to ensure that it is positive semi-definite.
-    batch_size: The batch size to use when fitting the model. If not provided, the full
-        data will be used as a single batch. Set this if the full data does not fit into
-        memory.
+    batch_size
+        The batch size to use when fitting the model. If not provided, the full
+        data will be used as a single batch when it fits on the target device. Set this
+        if the full data does not fit into memory.
+    max_epochs
+        Maximum number of EM iterations (default: ``100``).
+    accelerator
+        Target device selector: ``"auto"``, ``"cpu"``, ``"gpu"`` / ``"cuda"``,
+        ``"cuda:<index>"``, ``"mps"``, or a :class:`torch.device`.
+    devices
+        Device selection: ``"auto"``, ``1``, a positive integer count for local DDP,
+        ``-1`` / ``"all"`` for all visible CUDA devices, or a list of CUDA device indices.
+    precision
+        Floating-point precision: ``32`` / ``"32"`` / ``"32-true"`` / ``torch.float32`` or
+        ``64`` / ``"64"`` / ``"64-true"`` / ``torch.float64``.
+    strategy
+        Distributed launch strategy when ``devices > 1``: ``"auto"``, ``"ddp"``,
+        ``"ddp_spawn"``, or ``"ddp_fork"``.
+    enable_progress_bar
+        Whether to show a ``tqdm`` progress bar during fitting.
     trainer_params
-        Initialization parameters to use when initializing a PyTorch Lightning
-        trainer. By default, it disables various stdout logs unless TorchGMM is configured to
-        do verbose logging. Checkpointing and logging are disabled regardless of the log
-        level. This estimator further sets the following overridable defaults:
-        - ``max_epochs=100``.
+        Optional legacy dictionary of execution parameters (``accelerator``, ``devices``,
+        ``max_epochs``, ``precision``, ``strategy``, ``enable_progress_bar``). Direct
+        keyword arguments take precedence over entries in ``trainer_params``.
     random_state
         Initialization seed.
 
@@ -292,11 +261,17 @@ class Cluster(GaussianMixture):
         *,
         covariance_type: str = "full",
         init_strategy: str = "kmeans",
-        init_means: torch.Tensor = None,
+        init_means: torch.Tensor | None = None,
         convergence_tolerance: float = 0.001,
         covariance_regularization: float = 1e-06,
-        batch_size: int = None,
-        trainer_params: dict = None,
+        batch_size: int | None = None,
+        max_epochs: int | None = None,
+        accelerator: str | torch.device | None = None,
+        devices: int | list[int] | str | None = None,
+        precision: int | str | torch.dtype | None = None,
+        strategy: str | None = None,
+        enable_progress_bar: bool | None = None,
+        trainer_params: dict[str, Any] | None = None,
         random_state: AnyRandom = 0,
     ):
         super().__init__(
@@ -307,6 +282,12 @@ class Cluster(GaussianMixture):
             convergence_tolerance=convergence_tolerance,
             covariance_regularization=covariance_regularization,
             batch_size=batch_size,
+            max_epochs=max_epochs,
+            accelerator=accelerator,
+            devices=devices,
+            precision=precision,
+            strategy=strategy,
+            enable_progress_bar=enable_progress_bar,
             trainer_params=trainer_params,
             random_state=random_state,
         )
