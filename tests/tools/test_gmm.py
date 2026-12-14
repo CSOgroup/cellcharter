@@ -6,6 +6,7 @@ import scipy.sparse as sps
 import squidpy as sq
 import torch
 from sklearn.datasets import make_blobs
+from torchgmm.base.data import PreparedData
 
 import cellcharter as cc
 
@@ -64,3 +65,30 @@ class TestGaussianMixture:
         seed()
         self._fit_labels(X, 0)
         assert draw() == expected
+
+    def test_direct_runtime_kwargs_and_inference_methods(self):
+        X = self._data()
+        gmm = cc.tl.GaussianMixture(
+            n_clusters=8,
+            random_state=0,
+            accelerator="cpu",
+            max_epochs=20,
+            enable_progress_bar=False,
+        )
+        prepared = PreparedData.from_array(X, torch.device("cpu"), torch.float32)
+        gmm.fit(prepared)
+
+        labels = gmm.predict(prepared)
+        proba = gmm.predict_proba(prepared)
+        sample_nll = gmm.score_samples(prepared)
+        mean_nll = gmm.score(prepared)
+
+        assert isinstance(labels, np.ndarray)
+        assert labels.shape == (X.shape[0],)
+        assert isinstance(proba, torch.Tensor)
+        assert proba.shape == (X.shape[0], 8)
+        torch.testing.assert_close(proba.sum(dim=1), torch.ones(X.shape[0]))
+        assert isinstance(sample_nll, torch.Tensor)
+        assert sample_nll.shape == (X.shape[0],)
+        assert np.isclose(mean_nll, sample_nll.mean().item(), atol=1e-5)
+        assert np.isclose(mean_nll, gmm.nll_, atol=1e-4)

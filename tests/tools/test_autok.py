@@ -175,3 +175,33 @@ class TestClusterAutoK:
     def test_fowlkes_mallows_matches_sklearn(self, labels_true, labels_pred):
         """The default stability score is sklearn's, to the last bit."""
         assert _fowlkes_mallows_score(labels_true, labels_pred) == fowlkes_mallows_score(labels_true, labels_pred)
+
+    def test_reuses_prepared_data_across_fits(self):
+        """ClusterAutoK prepares data once and reuses the same PreparedData across all K and runs."""
+        from torchgmm.base.data import PreparedData
+
+        seen = []
+
+        class RecordingGMM(cc.tl.GaussianMixture):
+            def fit(self, data):
+                seen.append(("fit", data))
+                return super().fit(data)
+
+            def predict(self, data):
+                seen.append(("predict", data))
+                return super().predict(data)
+
+        adata = self._blobs_adata()
+        autok = cc.tl.ClusterAutoK(
+            n_clusters=(2, 3),
+            max_runs=2,
+            model_class=RecordingGMM,
+            model_params={"random_state": 0, "accelerator": "cpu", "enable_progress_bar": False},
+        )
+        autok.fit(adata, use_rep="X_rep")
+
+        # 4 K values (1, 2, 3, 4) x 2 runs x 2 calls (fit + predict)
+        assert len(seen) == 16
+        first = seen[0][1]
+        assert isinstance(first, PreparedData)
+        assert all(data is first for _, data in seen)
