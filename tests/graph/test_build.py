@@ -390,3 +390,56 @@ class TestConnectedComponents:
             res_dn = cc.gr.connected_components(ad_dense, cluster_key=key, min_cells=3, copy=True)
             np.testing.assert_array_equal(pd.isna(res_sp), pd.isna(res_dn))
             np.testing.assert_array_equal(np.asarray(res_sp)[~pd.isna(res_sp)], np.asarray(res_dn)[~pd.isna(res_dn)])
+
+    def test_connected_components_dense_nonfinite_ignored(self):
+        adj = np.array(
+            [
+                [0.0, np.nan, np.inf, 0.0],
+                [np.nan, 0.0, -np.inf, 1.0],
+                [np.inf, -np.inf, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+            ],
+            dtype=np.float32,
+        )
+        ad_obj = AnnData(
+            X=np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["a", "a", "a", "a"])}),
+            obsp={"spatial_connectivities": adj},
+        )
+        comp_cl = cc.gr.connected_components(ad_obj, cluster_key="cluster", min_cells=2, copy=True)
+        comp_all = cc.gr.connected_components(ad_obj, cluster_key=None, min_cells=2, copy=True)
+        # Only nodes 1 and 3 share a finite nonzero edge.
+        assert pd.isna(comp_cl[0]) and pd.isna(comp_cl[2])
+        assert comp_cl[1] == "0" and comp_cl[3] == "0"
+        np.testing.assert_array_equal(pd.isna(comp_cl), pd.isna(comp_all))
+        np.testing.assert_array_equal(np.asarray(comp_cl)[~pd.isna(comp_cl)], np.asarray(comp_all)[~pd.isna(comp_all)])
+
+    def test_remove_long_links_noncanonical_csr_duplicates(self):
+        # Logical distances are 6.0 (0->1: 3+3) and 4.0 (0->2: 4); 50th percentile is 5.0.
+        conns = sps.csr_matrix(([1.0, 1.0], [1, 2], [0, 2, 2, 2]), shape=(3, 3), dtype=np.float32)
+        dists = sps.csr_matrix(([3.0, 3.0, 4.0], [1, 1, 2], [0, 3, 3, 3]), shape=(3, 3), dtype=np.float32)
+        ad_obj = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obsp={"spatial_connectivities": conns, "spatial_distances": dists},
+            uns={"spatial_neighbors": {"params": {}}},
+        )
+        c_res, d_res = cc.gr.remove_long_links(ad_obj, distance_percentile=50.0, copy=True)
+        assert c_res[0, 1] == 0.0 and c_res[0, 2] == 1.0
+        assert d_res[0, 1] == 0.0 and d_res[0, 2] == 4.0
+
+    def test_remove_intra_cluster_links_aliased_csr_inplace(self):
+        shared = sps.csr_matrix(
+            ([1.0, 1.0, 1.0, 1.0], ([0, 1, 0, 2], [1, 0, 2, 0])),
+            shape=(3, 3),
+            dtype=np.float32,
+        )
+        ad_obj = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["a", "a", "b"])}),
+            obsp={"spatial_connectivities": shared, "spatial_distances": shared},
+        )
+        assert ad_obj.obsp["spatial_connectivities"] is ad_obj.obsp["spatial_distances"]
+        cc.gr.remove_intra_cluster_links(ad_obj, cluster_key="cluster", copy=False)
+        expected = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32)
+        np.testing.assert_allclose(ad_obj.obsp["spatial_connectivities"].toarray(), expected)
+        np.testing.assert_allclose(ad_obj.obsp["spatial_distances"].toarray(), expected)

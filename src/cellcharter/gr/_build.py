@@ -26,15 +26,19 @@ def _compact_csr(adjacency: sps.spmatrix | sps.sparray, keep_edges: np.ndarray) 
     cumsum = np.empty(keep.size + 1, dtype=indptr.dtype)
     cumsum[0] = 0
     np.cumsum(keep, out=cumsum[1:])
-    adjacency.data = adjacency.data[keep]
-    adjacency.indices = adjacency.indices[keep]
-    adjacency.indptr = cumsum[indptr]
+    new_data = adjacency.data[keep]
+    new_indices = adjacency.indices[keep]
+    new_indptr = cumsum[indptr]
+    adjacency.data = new_data
+    adjacency.indices = new_indices
+    adjacency.indptr = new_indptr
 
 
 def _same_csr_structure(mat1: sps.spmatrix | sps.sparray, mat2: sps.spmatrix | sps.sparray) -> bool:
     return (
         mat1.format == "csr"
         and mat2.format == "csr"
+        and mat1.shape == mat2.shape
         and mat1.nnz == mat2.nnz
         and np.array_equal(mat1.indptr, mat2.indptr)
         and np.array_equal(mat1.indices, mat2.indices)
@@ -92,15 +96,21 @@ def remove_long_links(
     if copy:
         conns, dists = conns.copy(), dists.copy()
 
+    if sps.issparse(conns) and not conns.has_canonical_format:
+        conns.sum_duplicates()
+    if sps.issparse(dists) and dists is not conns and not dists.has_canonical_format:
+        dists.sum_duplicates()
+
     nonzeros = dists.data[dists.data != 0]
     threshold = float(np.percentile(nonzeros, distance_percentile)) if nonzeros.size > 0 else 0.0
     too_long = dists.data > threshold
 
     if _same_csr_structure(conns, dists):
         conns.data[too_long] = 0
-        dists.data[too_long] = 0
         conns.eliminate_zeros()
-        dists.eliminate_zeros()
+        if dists is not conns:
+            dists.data[too_long] = 0
+            dists.eliminate_zeros()
     else:
         if dists.format == "csr":
             mask_cls = sps.csr_array if isinstance(conns, sps.sparray) else sps.csr_matrix
@@ -181,16 +191,18 @@ def remove_intra_cluster_links(
     dists = adata.obsp[distances_key].copy() if copy else adata.obsp[distances_key]
     codes = _label_codes(adata.obs[cluster_key])
 
+    same_obj = conns is dists
     if _same_csr_structure(conns, dists):
         row_codes = np.repeat(codes, np.diff(conns.indptr))
         col_codes = codes[conns.indices]
         keep_edges = (row_codes != col_codes) | (row_codes < 0)
         _compact_csr(conns, keep_edges)
-        _compact_csr(dists, keep_edges)
+        if not same_obj:
+            _compact_csr(dists, keep_edges)
     else:
         labels = adata.obs[cluster_key]
         conns = _remove_intra_cluster_links(labels, conns)
-        dists = _remove_intra_cluster_links(labels, dists)
+        dists = conns if same_obj else _remove_intra_cluster_links(labels, dists)
 
     if copy:
         return conns, dists
@@ -254,7 +266,8 @@ def connected_components(
         codes, _ = pd.factorize(adata.obs[cluster_key], sort=False)
         codes = codes.astype(np.intp, copy=False)
         if not sps.issparse(adj):
-            adj_csr = sps.csr_matrix(adj)
+            adj_arr = np.asarray(adj)
+            adj_csr = sps.csr_matrix(np.isfinite(adj_arr) & (adj_arr != 0))
         elif adj.format != "csr":
             adj_csr = adj.tocsr()
         else:
