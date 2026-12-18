@@ -17,6 +17,7 @@ from tqdm.auto import tqdm
 from cellcharter.gr._utils import _assert_connectivity_key
 
 _MAX_BATCH_EDGES = 4_000_000
+_DIFF_PERM_BUDGET = 2_000_000
 
 
 def _categorical_codes_and_categories(labels: pd.Series | pd.Categorical) -> tuple[np.ndarray, pd.Index]:
@@ -167,7 +168,7 @@ def _run_nhood_perm_chunk(
     batch_size: int,
     seed_seq: np.random.SeedSequence,
     edge_budget: int = _MAX_BATCH_EDGES,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray]:
     rng = np.random.default_rng(seed_seq)
     n_obs = codes.shape[0]
     n_edges = rows.shape[0]
@@ -307,7 +308,7 @@ def _expected_n_clusters_links(adj, labels, only_inter=False, symmetric=True):
     codes, categories = _categorical_codes_and_categories(labels)
     n_clusters = len(categories)
     n_obs = adj.shape[0]
-    total_deg = float(adj.sum())
+    total_deg = float(adj.sum(dtype=np.float64))
     valid_codes = codes[codes >= 0] if (codes < 0).any() else codes
     cell_counts = np.bincount(valid_codes, minlength=n_clusters).astype(np.float64)
 
@@ -337,7 +338,7 @@ def _nhood_enrichment(
     symmetric: bool = False,
     pvalues: bool = False,
     n_perms: int = 1000,
-    n_jobs: int = 1,
+    n_jobs: int | None = 1,
     batch_size: int = 10,
     observed_expected=False,
 ):
@@ -369,7 +370,7 @@ def _nhood_enrichment(
         )[:, None].astype(np.float64, copy=False)
     else:
         row_sums = counts.sum(axis=1, keepdims=True)
-    total_deg = float(rows.size) if unit_weights else float(data.sum())
+    total_deg = float(rows.size) if unit_weights else float(data.sum(dtype=np.float64))
 
     if not pvalues:
         valid_codes = codes[codes >= 0] if has_neg else codes
@@ -406,7 +407,7 @@ def _nhood_enrichment(
                 cols_use = cols
                 weights_use = weights
 
-            n_workers = (os.cpu_count() or 1) if n_jobs == -1 else max(1, int(n_jobs))
+            n_workers = (os.cpu_count() or 1) if (n_jobs is None or n_jobs == -1) else max(1, int(n_jobs))
             n_workers = min(n_workers, n_perms)
             eff_batch = max(1, int(batch_size))
             per_worker_budget = max(1, _MAX_BATCH_EDGES // n_workers)
@@ -501,7 +502,7 @@ def nhood_enrichment(
     symmetric: bool = False,
     pvalues: bool = False,
     n_perms: int = 1000,
-    n_jobs: int = 1,
+    n_jobs: int | None = 1,
     batch_size: int = 10,
     observed_expected: bool = False,
     copy: bool = False,
@@ -592,7 +593,7 @@ def _diff_nhood_enrichment(
     **nhood_kwargs,
 ):
     del n_jobs  # Vectorized NumPy batching replaces process-pool spawning.
-    allowed_kwargs = {"log_fold_change", "only_inter", "symmetric"}
+    allowed_kwargs = {"log_fold_change", "only_inter", "symmetric", "batch_size", "observed_expected"}
     unknown_kwargs = set(nhood_kwargs) - allowed_kwargs
     if unknown_kwargs:
         bad = ", ".join(sorted(unknown_kwargs))
@@ -623,62 +624,75 @@ def _diff_nhood_enrichment(
     valid_both = (u_codes >= 0) & (v_codes >= 0) if has_neg else np.ones(rows.size, dtype=bool)
     valid_src = (u_codes >= 0) if has_neg else np.ones(rows.size, dtype=bool)
 
+    req_cond_to_idx: dict[object, int] = {}
+    for cat in condition_groups:
+        if cat in cond_to_idx and cat not in req_cond_to_idx:
+            req_cond_to_idx[cat] = len(req_cond_to_idx)
+    n_req = len(req_cond_to_idx)
+    if n_req > 0:
+        cond_remap = np.full(n_conds, -1, dtype=np.intp)
+        for cat, r_idx in req_cond_to_idx.items():
+            cond_remap[cond_to_idx[cat]] = r_idx
+        req_codes = np.where(cond_codes >= 0, cond_remap[np.maximum(cond_codes, 0)], -1)
+    else:
+        req_codes = np.full(cond_codes.shape, -1, dtype=np.intp)
+
     # Per-condition cell counts, link matrices (both endpoints labeled), and normalization totals (retained edges).
-    valid_cells = (codes >= 0) & (cond_codes >= 0) if (has_neg or (cond_codes < 0).any()) else (cond_codes >= 0)
-    n_obs_cond = np.bincount(cond_codes[cond_codes >= 0], minlength=n_conds).astype(np.int64)
+    valid_cells = (codes >= 0) & (req_codes >= 0)
+    n_obs_cond = np.bincount(req_codes[req_codes >= 0], minlength=n_req).astype(np.int64)
     cnt_cond = (
-        np.bincount(cond_codes[valid_cells] * n_clusters + codes[valid_cells], minlength=n_conds * n_clusters)
-        .reshape(n_conds, n_clusters)
+        np.bincount(req_codes[valid_cells] * n_clusters + codes[valid_cells], minlength=n_req * n_clusters)
+        .reshape(n_req, n_clusters)
         .astype(np.float64)
     )
 
-    cond_u = cond_codes[rows]
-    cond_v = cond_codes[cols]
-    same_cond = (cond_u == cond_v) & (cond_u >= 0)
+    req_u = req_codes[rows]
+    req_v = req_codes[cols]
+    same_cond = (req_u == req_v) & (req_u >= 0)
     same_cond_both = same_cond & valid_both
     if np.any(same_cond_both):
         flat_c = (
-            cond_u[same_cond_both] * (n_clusters * n_clusters)
+            req_u[same_cond_both] * (n_clusters * n_clusters)
             + u_codes[same_cond_both] * n_clusters
             + v_codes[same_cond_both]
         )
         w_c = None if unit_weights else data[same_cond_both]
         m_cond = (
-            np.bincount(flat_c, weights=w_c, minlength=n_conds * n_clusters * n_clusters)
-            .reshape(n_conds, n_clusters, n_clusters)
+            np.bincount(flat_c, weights=w_c, minlength=n_req * n_clusters * n_clusters)
+            .reshape(n_req, n_clusters, n_clusters)
             .astype(np.float64)
         )
     else:
-        m_cond = np.zeros((n_conds, n_clusters, n_clusters), dtype=np.float64)
+        m_cond = np.zeros((n_req, n_clusters, n_clusters), dtype=np.float64)
 
     if np.any(same_cond):
         deg_cond = np.bincount(
-            cond_u[same_cond],
+            req_u[same_cond],
             weights=None if unit_weights else data[same_cond],
-            minlength=n_conds,
+            minlength=n_req,
         ).astype(np.float64)
     else:
-        deg_cond = np.zeros(n_conds, dtype=np.float64)
+        deg_cond = np.zeros(n_req, dtype=np.float64)
 
     if has_neg:
         same_cond_src = same_cond & valid_src
         if np.any(same_cond_src):
-            flat_rc = cond_u[same_cond_src] * n_clusters + u_codes[same_cond_src]
+            flat_rc = req_u[same_cond_src] * n_clusters + u_codes[same_cond_src]
             w_rc = None if unit_weights else data[same_cond_src]
             row_sums_cond = (
-                np.bincount(flat_rc, weights=w_rc, minlength=n_conds * n_clusters)
-                .reshape(n_conds, n_clusters, 1)
+                np.bincount(flat_rc, weights=w_rc, minlength=n_req * n_clusters)
+                .reshape(n_req, n_clusters, 1)
                 .astype(np.float64)
             )
         else:
-            row_sums_cond = np.zeros((n_conds, n_clusters, 1), dtype=np.float64)
+            row_sums_cond = np.zeros((n_req, n_clusters, 1), dtype=np.float64)
     else:
         row_sums_cond = m_cond.sum(axis=2, keepdims=True)
 
     enrichments = {}
     diag = np.arange(n_clusters)
     for condition in condition_groups:
-        c_idx = cond_to_idx.get(condition)
+        c_idx = req_cond_to_idx.get(condition)
         if c_idx is None:
             enr = np.full((n_clusters, n_clusters), np.nan, dtype=np.float64)
         else:
@@ -808,11 +822,13 @@ def _diff_nhood_enrichment(
             s1_libs = np.unique(lib_codes[cond_codes == c1_idx]) if c1_idx >= 0 else np.empty(0, dtype=np.intp)
             s2_libs = np.unique(lib_codes[cond_codes == c2_idx]) if c2_idx >= 0 else np.empty(0, dtype=np.intp)
             n1 = s1_libs.size
-            all_libs = np.unique(np.concatenate((s1_libs, s2_libs)))
+            all_libs = np.concatenate((s1_libs, s2_libs))
 
             if n_perms > 0 and all_libs.size > 0:
                 kk = max(1, n_clusters * n_clusters)
-                perm_batch = max(1, min(n_perms, max(1, 2_000_000 // kk)))
+                pair_dim = 0 if all_intra_lib else n_pairs
+                per_draw = max(1, kk + n_lib_slots + all_libs.size + pair_dim)
+                perm_batch = max(1, min(n_perms, _DIFF_PERM_BUDGET // per_draw))
                 perm_buf = np.empty((perm_batch, all_libs.size), dtype=np.intp)
                 in_g1_buf = np.empty((perm_batch, n_lib_slots), dtype=bool)
                 in_g0_buf = np.empty((perm_batch, n_lib_slots), dtype=bool)
@@ -826,17 +842,13 @@ def _diff_nhood_enrichment(
                     p_all[:] = all_libs
                     rng.permuted(p_all, axis=1, out=p_all)
                     p_s1 = p_all[:, :n1]
-                    p_s2 = p_all[:, n1:]
 
                     in_g1 = in_g1_buf[:b]
                     in_g0 = in_g0_buf[:b]
                     in_g1.fill(False)
-                    in_g0.fill(False)
-                    b_idx = np.arange(b)[:, None]
                     if p_s1.size > 0:
-                        in_g1[b_idx, p_s1] = True
-                    if p_s2.size > 0:
-                        in_g0[b_idx, p_s2] = True
+                        in_g1[np.arange(b)[:, None], p_s1] = True
+                    np.logical_not(in_g1, out=in_g0)
 
                     g1_f = in_g1.astype(np.float64)
                     g0_f = in_g0.astype(np.float64)
@@ -860,22 +872,48 @@ def _diff_nhood_enrichment(
                             else None
                         )
                     else:
-                        active_g1 = (in_g1[:, pair_u] & in_g1[:, pair_v]).astype(np.float64)
-                        active_g0 = (in_g0[:, pair_u] & in_g0[:, pair_v]).astype(np.float64)
-                        m_1 = np.tensordot(active_g1, m_pairs, axes=(1, 0))
-                        m_0 = np.tensordot(active_g0, m_pairs, axes=(1, 0))
-                        deg_1 = active_g1 @ deg_pairs
-                        deg_0 = active_g0 @ deg_pairs
-                        row_1 = (
-                            np.tensordot(active_g1, row_sums_pairs, axes=(1, 0))[:, :, None]
-                            if row_sums_pairs is not None
-                            else None
-                        )
-                        row_0 = (
-                            np.tensordot(active_g0, row_sums_pairs, axes=(1, 0))[:, :, None]
-                            if row_sums_pairs is not None
-                            else None
-                        )
+                        p_step = max(1, _DIFF_PERM_BUDGET // b)
+                        if n_pairs <= p_step:
+                            active_g1 = (in_g1[:, pair_u] & in_g1[:, pair_v]).astype(np.float64)
+                            active_g0 = (in_g0[:, pair_u] & in_g0[:, pair_v]).astype(np.float64)
+                            m_1 = np.tensordot(active_g1, m_pairs, axes=(1, 0))
+                            m_0 = np.tensordot(active_g0, m_pairs, axes=(1, 0))
+                            deg_1 = active_g1 @ deg_pairs
+                            deg_0 = active_g0 @ deg_pairs
+                            row_1 = (
+                                np.tensordot(active_g1, row_sums_pairs, axes=(1, 0))[:, :, None]
+                                if row_sums_pairs is not None
+                                else None
+                            )
+                            row_0 = (
+                                np.tensordot(active_g0, row_sums_pairs, axes=(1, 0))[:, :, None]
+                                if row_sums_pairs is not None
+                                else None
+                            )
+                        else:
+                            m_1 = np.zeros((b, n_clusters, n_clusters), dtype=np.float64)
+                            m_0 = np.zeros((b, n_clusters, n_clusters), dtype=np.float64)
+                            deg_1 = np.zeros(b, dtype=np.float64)
+                            deg_0 = np.zeros(b, dtype=np.float64)
+                            row_1 = (
+                                np.zeros((b, n_clusters, 1), dtype=np.float64) if row_sums_pairs is not None else None
+                            )
+                            row_0 = (
+                                np.zeros((b, n_clusters, 1), dtype=np.float64) if row_sums_pairs is not None else None
+                            )
+                            for p0 in range(0, n_pairs, p_step):
+                                p1 = min(n_pairs, p0 + p_step)
+                                pu = pair_u[p0:p1]
+                                pv = pair_v[p0:p1]
+                                ag1 = (in_g1[:, pu] & in_g1[:, pv]).astype(np.float64)
+                                ag0 = (in_g0[:, pu] & in_g0[:, pv]).astype(np.float64)
+                                m_1 += np.tensordot(ag1, m_pairs[p0:p1], axes=(1, 0))
+                                m_0 += np.tensordot(ag0, m_pairs[p0:p1], axes=(1, 0))
+                                deg_1 += ag1 @ deg_pairs[p0:p1]
+                                deg_0 += ag0 @ deg_pairs[p0:p1]
+                                if row_sums_pairs is not None:
+                                    row_1 += np.tensordot(ag1, row_sums_pairs[p0:p1], axes=(1, 0))[:, :, None]
+                                    row_0 += np.tensordot(ag0, row_sums_pairs[p0:p1], axes=(1, 0))[:, :, None]
 
                     enr_0 = _stats_from_counts_batch(
                         m_0, row_0, cnt_0, n_0, deg_0, log_fold_change, only_inter, symmetric
@@ -961,6 +999,7 @@ def diff_nhood_enrichment(
         warnings.warn(
             "The `observed_expected` can be used only in `pl.nhood_enrichment`, hence it will be ignored.", stacklevel=2
         )
+        nhood_kwargs.pop("observed_expected")
 
     diff_nhood = _diff_nhood_enrichment(
         labels=adata.obs[cluster_key],

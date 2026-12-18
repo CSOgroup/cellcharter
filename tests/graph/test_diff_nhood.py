@@ -260,3 +260,98 @@ class TestDiffNhoodEnrichment:
             r1["c1_c2"]["enrichment"].to_numpy(), r2["c1_c2"]["enrichment"].to_numpy(), equal_nan=True
         )
         np.testing.assert_allclose(r1["c1_c2"]["pvalue"].to_numpy(), r2["c1_c2"]["pvalue"].to_numpy(), equal_nan=True)
+
+    def test_forwarded_kwargs_complement_shared_libs_and_many_cond_cats(self):
+        # 1. observed_expected warns and is ignored; batch_size is accepted cleanly.
+        adj_base = sps.csr_matrix(([1.0, 1.0], ([0, 2], [1, 3])), shape=(4, 4))
+        ad_base = AnnData(
+            X=np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(["A", "B", "A", "B"], categories=["A", "B"]),
+                    "condition": pd.Categorical(["c1", "c1", "c2", "c2"], categories=["c1", "c2"]),
+                    "library_id": pd.Categorical(["l1", "l1", "l2", "l2"]),
+                }
+            ),
+            obsp={"spatial_connectivities": adj_base},
+        )
+        with pytest.warns(UserWarning, match="observed_expected"):
+            res_oe = cc.gr.diff_nhood_enrichment(
+                ad_base, cluster_key="cluster", condition_key="condition", observed_expected=True, copy=True
+            )
+        res_bs = cc.gr.diff_nhood_enrichment(
+            ad_base, cluster_key="cluster", condition_key="condition", batch_size=5, copy=True
+        )
+        np.testing.assert_allclose(
+            res_oe["c1_c2"]["enrichment"].to_numpy(), res_bs["c1_c2"]["enrichment"].to_numpy(), equal_nan=True
+        )
+
+        # 2. Three conditions preserve full complement in permutations.
+        adj_3 = sps.csr_matrix(([4.0, 2.0, 8.0], ([0, 2, 4], [1, 3, 5])), shape=(6, 6))
+        ad_3 = AnnData(
+            X=np.zeros((6, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(["A", "B"] * 3, categories=["A", "B"]),
+                    "condition": pd.Categorical(["c1", "c1", "c2", "c2", "c3", "c3"], categories=["c1", "c2", "c3"]),
+                    "library_id": pd.Categorical(["lib1", "lib1", "lib2", "lib2", "lib3", "lib3"]),
+                }
+            ),
+            obsp={"spatial_connectivities": adj_3},
+        )
+        res_3 = cc.gr.diff_nhood_enrichment(
+            ad_3,
+            cluster_key="cluster",
+            condition_key="condition",
+            condition_groups=("c1", "c2"),
+            library_key="library_id",
+            only_inter=True,
+            symmetric=True,
+            pvalues=True,
+            n_perms=20,
+            copy=True,
+        )
+        np.testing.assert_allclose(res_3["c1_c2"]["enrichment"].loc["A", "B"], 1.5, rtol=1e-12)
+        np.testing.assert_allclose(res_3["c1_c2"]["pvalue"].loc["A", "B"], 1.0, rtol=1e-12)
+
+        # 3. Shared library ID across conditions preserves ticket multiplicity.
+        adj_shared = sps.csr_matrix(([4.0, 8.0, 2.0], ([0, 2, 4], [1, 3, 5])), shape=(6, 6))
+        ad_shared = AnnData(
+            X=np.zeros((6, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(["A", "B"] * 3, categories=["A", "B"]),
+                    "condition": pd.Categorical(["c1"] * 4 + ["c2"] * 2, categories=["c1", "c2"]),
+                    "library_id": pd.Categorical(["S", "S", "T", "T", "S", "S"]),
+                }
+            ),
+            obsp={"spatial_connectivities": adj_shared},
+        )
+        np.random.seed(0)
+        res_shared = cc.gr.diff_nhood_enrichment(
+            ad_shared,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            only_inter=True,
+            symmetric=True,
+            pvalues=True,
+            n_perms=200,
+            copy=True,
+        )
+        assert res_shared["c1_c2"]["pvalue"].loc["A", "B"] < 1.0
+
+        # 4. Many unused condition categories match compact category subset.
+        many_cats = ["c1", "c2"] + [f"unused_{i}" for i in range(498)]
+        ad_many_cats = ad_base.copy()
+        ad_many_cats.obs["condition"] = ad_many_cats.obs["condition"].cat.set_categories(many_cats)
+        res_many = cc.gr.diff_nhood_enrichment(
+            ad_many_cats,
+            cluster_key="cluster",
+            condition_key="condition",
+            condition_groups=("c1", "c2"),
+            copy=True,
+        )
+        np.testing.assert_allclose(
+            res_many["c1_c2"]["enrichment"].to_numpy(), res_bs["c1_c2"]["enrichment"].to_numpy(), equal_nan=True
+        )

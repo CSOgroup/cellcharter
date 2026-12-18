@@ -171,8 +171,8 @@ class TestNhoodEnrichment:
         np.testing.assert_allclose(res["expected"].to_numpy(), exp_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
         np.testing.assert_allclose(res["enrichment"].to_numpy(), enr_ref, rtol=1e-12, atol=1e-12, equal_nan=True)
 
-    @pytest.mark.parametrize("n_jobs", [1, 2, -1])
-    def test_perm_n_jobs_and_asymmetric_graph(self, n_jobs: int):
+    @pytest.mark.parametrize("n_jobs", [1, 2, -1, None])
+    def test_perm_n_jobs_and_asymmetric_graph(self, n_jobs: int | None):
         rng = np.random.default_rng(11)
         n_obs = 120
         rows = rng.integers(0, n_obs, size=400)
@@ -325,3 +325,24 @@ class TestNhoodEnrichment:
         r2 = cc.gr.nhood_enrichment(ad_seed, cluster_key="cluster", pvalues=True, n_perms=60, n_jobs=2, copy=True)
         np.testing.assert_allclose(r1["enrichment"].to_numpy(), r2["enrichment"].to_numpy(), equal_nan=True)
         np.testing.assert_allclose(r1["pvalue"].to_numpy(), r2["pvalue"].to_numpy(), equal_nan=True)
+
+    def test_large_int64_weights_no_overflow(self):
+        data = np.array([2**62, 2**62], dtype=np.int64)
+        adj = scipy.sparse.csr_matrix((data, ([0, 1], [1, 0])), shape=(2, 2))
+        ad_big = AnnData(
+            X=np.zeros((2, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["A", "B"], categories=["A", "B"])}),
+            obsp={"spatial_connectivities": adj},
+        )
+        res = cc.gr.nhood_enrichment(
+            ad_big,
+            cluster_key="cluster",
+            only_inter=False,
+            symmetric=True,
+            pvalues=False,
+            observed_expected=True,
+            copy=True,
+        )
+        expected_ab = float(2**63) / 4.0
+        np.testing.assert_allclose(res["expected"].loc["A", "B"], expected_ab, rtol=1e-12)
+        assert np.all(np.isfinite(res["enrichment"].to_numpy()))
