@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+import os
 import warnings
-from concurrent.futures import ProcessPoolExecutor, as_completed
-from functools import partial
+from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
 
 import numpy as np
@@ -14,61 +14,313 @@ from squidpy._docs import d
 from squidpy.gr._utils import _assert_categorical_obs
 from tqdm.auto import tqdm
 
-from cellcharter.gr._build import _remove_intra_cluster_links
 from cellcharter.gr._utils import _assert_connectivity_key
+
+_MAX_BATCH_EDGES = 4_000_000
+
+
+def _categorical_codes_and_categories(labels: pd.Series | pd.Categorical) -> tuple[np.ndarray, pd.Index]:
+    if isinstance(labels, pd.Categorical):
+        return np.asarray(labels.codes, dtype=np.intp), labels.categories
+    if hasattr(labels, "cat"):
+        return labels.cat.codes.to_numpy(dtype=np.intp, copy=False), labels.cat.categories
+    cat = pd.Categorical(labels)
+    return np.asarray(cat.codes, dtype=np.intp), cat.categories
+
+
+def _extract_csr_edges(
+    adj: sp.spmatrix | sp.sparray,
+) -> tuple[sp.spmatrix | sp.sparray, np.ndarray, np.ndarray, np.ndarray, bool]:
+    if adj.format != "csr":
+        adj = adj.tocsr()
+    n_obs = adj.shape[0]
+    indptr = adj.indptr
+    rows = np.repeat(np.arange(n_obs, dtype=np.intp), np.diff(indptr))
+    cols = adj.indices.astype(np.intp, copy=False)
+    data = np.asarray(adj.data)
+    unit_weights = data.size > 0 and bool(np.all(data == 1))
+    return adj, rows, cols, data, unit_weights
+
+
+def _count_link_matrix(
+    u_codes: np.ndarray,
+    v_codes: np.ndarray,
+    data: np.ndarray,
+    n_clusters: int,
+    unit_weights: bool,
+    has_neg: bool,
+) -> np.ndarray:
+    if u_codes.size == 0 or n_clusters == 0:
+        return np.zeros((n_clusters, n_clusters), dtype=np.float64)
+    if has_neg:
+        valid = (u_codes >= 0) & (v_codes >= 0)
+        u_codes = u_codes[valid]
+        v_codes = v_codes[valid]
+        weights = None if unit_weights else data[valid]
+    else:
+        weights = None if unit_weights else data
+
+    if u_codes.size == 0:
+        return np.zeros((n_clusters, n_clusters), dtype=np.float64)
+
+    flat = u_codes * n_clusters + v_codes
+    counts = np.bincount(flat, weights=weights, minlength=n_clusters * n_clusters)
+    return counts.reshape(n_clusters, n_clusters).astype(np.float64, copy=False)
+
+
+def _stats_from_counts(
+    counts: np.ndarray,
+    row_sums: np.ndarray,
+    cell_counts: np.ndarray,
+    n_obs: int,
+    total_deg: float,
+    only_inter: bool,
+    symmetric: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_clusters = counts.shape[0]
+    if symmetric:
+        observed = counts.astype(np.float64, copy=True)
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            observed = np.where(row_sums > 0, counts / row_sums, np.nan)
+
+    expected = np.full((n_clusters, n_clusters), np.nan, dtype=np.float64)
+    if total_deg > 0 and n_obs > 0:
+        if not symmetric:
+            expected[:] = cell_counts / float(n_obs)
+        else:
+            expected = np.outer(cell_counts, cell_counts) * (total_deg / float(n_obs * n_obs))
+            diag = np.arange(n_clusters)
+            expected[diag, diag] /= 2.0
+
+    if only_inter:
+        diag = np.arange(n_clusters)
+        expected[diag, diag] = np.nan
+
+    return observed, expected
+
+
+def _stats_from_counts_batch(
+    counts: np.ndarray,
+    cell_counts: np.ndarray,
+    n_obs: np.ndarray,
+    total_deg: np.ndarray,
+    log_fold_change: bool,
+    only_inter: bool,
+    symmetric: bool,
+) -> np.ndarray:
+    n_perms, n_clusters, _ = counts.shape
+    if symmetric:
+        observed = counts
+    else:
+        row_sums = counts.sum(axis=2, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            observed = np.where(row_sums > 0, counts / row_sums, np.nan)
+
+    valid = (total_deg > 0) & (n_obs > 0)
+    if not symmetric:
+        expected = np.full((n_perms, 1, n_clusters), np.nan, dtype=np.float64)
+        if np.any(valid):
+            expected[valid, 0, :] = cell_counts[valid] / n_obs[valid, None]
+    else:
+        expected = np.full((n_perms, n_clusters, n_clusters), np.nan, dtype=np.float64)
+        if np.any(valid):
+            c_v = cell_counts[valid]
+            scale = total_deg[valid] / (n_obs[valid] ** 2)
+            exp_v = c_v[:, :, None] * c_v[:, None, :] * scale[:, None, None]
+            diag = np.arange(n_clusters)
+            exp_v[:, diag, diag] /= 2.0
+            expected[valid] = exp_v
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        enrichment = np.log2(observed / expected) if log_fold_change else observed - expected
+
+    if only_inter:
+        diag = np.arange(n_clusters)
+        enrichment[:, diag, diag] = np.nan
+
+    return enrichment
+
+
+def _run_nhood_perm_chunk(
+    n_chunk: int,
+    codes: np.ndarray,
+    rows: np.ndarray,
+    cols: np.ndarray,
+    weights: np.ndarray | None,
+    n_clusters: int,
+    symmetric: bool,
+    has_neg: bool,
+    is_graph_sym: bool,
+    self_nodes: np.ndarray | None,
+    self_weights: np.ndarray | None,
+    obs_values: np.ndarray,
+    batch_size: int,
+    seed_seq: np.random.SeedSequence,
+    edge_budget: int = _MAX_BATCH_EDGES,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed_seq)
+    n_obs = codes.shape[0]
+    n_edges = rows.shape[0]
+    kk = n_clusters * n_clusters
+
+    batch_len = max(1, min(n_chunk, batch_size, edge_budget // max(1, n_edges)))
+    idx_dtype = np.int32 if (n_clusters < 2_000_000_000 and batch_len * kk + 1 < 2_000_000_000) else np.intp
+    codes_use = np.asarray(codes, dtype=idx_dtype)
+    perm_buf = np.empty((batch_len, n_obs), dtype=idx_dtype)
+    k_stride = idx_dtype(n_clusters)
+    k1_stride = idx_dtype(n_clusters + 1)
+
+    obs_sum = np.zeros((n_clusters, n_clusters), dtype=np.float64)
+    obs_valid = np.zeros((n_clusters, n_clusters), dtype=np.int64)
+    pval_counts = np.zeros((n_clusters, n_clusters), dtype=np.int64)
+
+    pos_mask = obs_values > 0
+    neg_mask = obs_values < 0
+    has_self = self_nodes is not None and self_nodes.size > 0
+    w_dtype = np.float64 if weights is not None else np.int64
+
+    done = 0
+    while done < n_chunk:
+        b = min(batch_len, n_chunk - done)
+        p_slice = perm_buf[:b]
+        p_slice[:] = codes_use
+        rng.permuted(p_slice, axis=1, out=p_slice)
+
+        batch_offsets = (np.arange(b, dtype=idx_dtype) * kk)[:, None]
+        if n_edges > 0:
+            cu = p_slice[:, rows]
+            cv = p_slice[:, cols]
+            if not has_neg:
+                flat = cu * k_stride + cv + batch_offsets
+                w_batch = None if weights is None else np.broadcast_to(weights, (b, n_edges)).ravel()
+                cnts = np.bincount(flat.ravel(), weights=w_batch, minlength=b * kk).reshape(b, n_clusters, n_clusters)
+            else:
+                invalid_bin = b * kk
+                inv_kk = idx_dtype(invalid_bin)
+                valid = (cu >= 0) & (cv >= 0)
+                flat = np.where(valid, cu * k_stride + cv + batch_offsets, inv_kk)
+                w_batch = None if weights is None else np.broadcast_to(weights, (b, n_edges)).ravel()
+                cnts = np.bincount(flat.ravel(), weights=w_batch, minlength=invalid_bin + 1)[:invalid_bin].reshape(
+                    b, n_clusters, n_clusters
+                )
+            cnts = cnts.astype(w_dtype, copy=False)
+        else:
+            cnts = np.zeros((b, n_clusters, n_clusters), dtype=w_dtype)
+
+        if is_graph_sym:
+            m_batch = cnts + cnts.swapaxes(1, 2)
+            if has_self:
+                cs = p_slice[:, self_nodes]
+                w_s = None if self_weights is None else np.broadcast_to(self_weights, (b, self_nodes.size)).ravel()
+                if not has_neg:
+                    flat_s = cs * k1_stride + batch_offsets
+                    s_cnts = np.bincount(flat_s.ravel(), weights=w_s, minlength=b * kk).reshape(
+                        b, n_clusters, n_clusters
+                    )
+                else:
+                    invalid_bin = b * kk
+                    inv_kk = idx_dtype(invalid_bin)
+                    flat_s = np.where(cs >= 0, cs * k1_stride + batch_offsets, inv_kk)
+                    s_cnts = np.bincount(flat_s.ravel(), weights=w_s, minlength=invalid_bin + 1)[:invalid_bin].reshape(
+                        b, n_clusters, n_clusters
+                    )
+                m_batch = m_batch + s_cnts
+        else:
+            m_batch = cnts
+
+        if symmetric:
+            perm_obs = m_batch.astype(np.float64, copy=False)
+        else:
+            if has_neg and n_edges > 0:
+                k_offsets = (np.arange(b, dtype=idx_dtype) * n_clusters)[:, None]
+                inv_k = idx_dtype(b * n_clusters)
+                if is_graph_sym:
+                    cu_all = np.concatenate([cu, cv], axis=1)
+                    if weights is None:
+                        w_all = None
+                    else:
+                        w_parts = [weights, weights]
+                        if has_self:
+                            w_parts.append(self_weights)
+                        w_sym = np.concatenate(w_parts)
+                        w_all = np.broadcast_to(w_sym, (b, w_sym.size)).ravel()
+                    if has_self:
+                        cu_all = np.concatenate([cu_all, cs], axis=1)
+                    valid_u = cu_all >= 0
+                    flat_u = np.where(valid_u, cu_all + k_offsets, inv_k)
+                    row_sums = (
+                        np.bincount(flat_u.ravel(), weights=w_all, minlength=b * n_clusters + 1)[: b * n_clusters]
+                        .reshape(b, n_clusters, 1)
+                        .astype(np.float64, copy=False)
+                    )
+                else:
+                    valid_u = cu >= 0
+                    flat_u = np.where(valid_u, cu + k_offsets, inv_k)
+                    w_u = None if weights is None else np.broadcast_to(weights, (b, n_edges)).ravel()
+                    row_sums = (
+                        np.bincount(flat_u.ravel(), weights=w_u, minlength=b * n_clusters + 1)[: b * n_clusters]
+                        .reshape(b, n_clusters, 1)
+                        .astype(np.float64, copy=False)
+                    )
+            else:
+                row_sums = m_batch.sum(axis=2, keepdims=True)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                perm_obs = np.where(row_sums > 0, m_batch / row_sums, np.nan)
+
+        finite_mask = ~np.isnan(perm_obs)
+        obs_valid += finite_mask.sum(axis=0)
+        obs_sum += np.where(finite_mask, perm_obs, 0.0).sum(axis=0)
+
+        if np.any(pos_mask):
+            pval_counts[pos_mask] += (perm_obs[:, pos_mask] < obs_values[None, pos_mask]).sum(axis=0)
+        if np.any(neg_mask):
+            pval_counts[neg_mask] += (perm_obs[:, neg_mask] > obs_values[None, neg_mask]).sum(axis=0)
+
+        done += b
+
+    return obs_sum, obs_valid, pval_counts
 
 
 def _observed_n_clusters_links(adj, labels, symmetric=True):
-    labels_unique = labels.cat.categories
-    obs = np.zeros((len(labels_unique), len(labels_unique)))
-    for i, l1 in enumerate(labels_unique):
-        total_cluster_links = adj[labels.values == l1]
-
-        for j, l2 in enumerate(labels_unique):
-            other_cluster_links = total_cluster_links[:, labels.values == l2]
-
-            if not symmetric:
-                obs[i, j] = np.sum(other_cluster_links) / np.sum(total_cluster_links)
-            else:
-                obs[i, j] = np.sum(other_cluster_links)
-    obs = pd.DataFrame(obs, columns=labels_unique, index=labels_unique)
-    return obs
+    codes, categories = _categorical_codes_and_categories(labels)
+    n_clusters = len(categories)
+    _, rows, cols, data, unit_weights = _extract_csr_edges(adj)
+    has_neg = bool((codes < 0).any())
+    counts = _count_link_matrix(codes[rows], codes[cols], data, n_clusters, unit_weights, has_neg)
+    if not symmetric:
+        row_sums = counts.sum(axis=1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            obs = np.where(row_sums > 0, counts / row_sums, np.nan)
+    else:
+        obs = counts
+    return pd.DataFrame(obs, columns=categories, index=categories)
 
 
 def _expected_n_clusters_links(adj, labels, only_inter=False, symmetric=True):
-    labels_unique = labels.cat.categories
-    degrees = np.array([np.mean(np.sum(adj, axis=1))] * adj.shape[0])
+    codes, categories = _categorical_codes_and_categories(labels)
+    n_clusters = len(categories)
+    n_obs = adj.shape[0]
+    total_deg = float(adj.sum())
+    valid_codes = codes[codes >= 0] if (codes < 0).any() else codes
+    cell_counts = np.bincount(valid_codes, minlength=n_clusters).astype(np.float64)
 
-    exp = np.zeros((len(labels_unique), len(labels_unique)))
-    for i, c1 in enumerate(labels_unique):
-        for j, c2 in enumerate(labels_unique):
-            source_factor = np.sum(degrees[labels == c1])
-            target_factor = np.sum(degrees[labels == c2])
+    exp = np.full((n_clusters, n_clusters), np.nan, dtype=np.float64)
+    if total_deg > 0 and n_obs > 0:
+        if not symmetric:
+            exp[:] = cell_counts / float(n_obs)
+        else:
+            exp = np.outer(cell_counts, cell_counts) * (total_deg / float(n_obs * n_obs))
+            diag = np.arange(n_clusters)
+            exp[diag, diag] /= 2.0
+    if only_inter and not symmetric:
+        diag = np.arange(n_clusters)
+        exp[diag, diag] = np.nan
+    elif only_inter and symmetric:
+        # Upstream divides diagonal by 2 when symmetric; only_inter masking happens after.
+        pass
 
-            exp[i, j] = target_factor
-            exp[i, j] /= np.sum(degrees)
-            if c1 == c2:
-                if symmetric:
-                    exp[i, j] /= 2
-                elif only_inter:
-                    exp[i, j] = np.nan
-            if symmetric:
-                exp[i, j] *= source_factor
-
-    exp = pd.DataFrame(exp, columns=labels_unique, index=labels_unique)
-    return exp
-
-
-def _observed_permuted(adj, labels, observed, symmetric=True, batch_size=1):
-    results = []
-    for _ in range(batch_size):
-        # Permute labels
-        curr_labels = labels.sample(frac=1).reset_index(drop=True)
-        permuted = _observed_n_clusters_links(adj, curr_labels, symmetric=symmetric)
-        counts_pos = permuted.values[observed.values > 0] < observed.values[observed.values > 0]
-        counts_neg = permuted.values[observed.values < 0] > observed.values[observed.values < 0]
-        results.append((permuted, counts_pos, counts_neg))
-    return results
+    return pd.DataFrame(exp, columns=categories, index=categories)
 
 
 def _nhood_enrichment(
@@ -83,65 +335,145 @@ def _nhood_enrichment(
     batch_size: int = 10,
     observed_expected=False,
 ):
-    if only_inter:
-        adj = _remove_intra_cluster_links(labels, adj)
+    codes, cluster_categories = _categorical_codes_and_categories(labels)
+    n_clusters = len(cluster_categories)
+    n_obs = adj.shape[0]
+    has_neg = bool((codes < 0).any())
 
-    cluster_categories = labels.cat.categories
+    adj_csr, rows, cols, data, unit_weights = _extract_csr_edges(adj)
+    is_adj_sym = (adj_csr != adj_csr.T).nnz == 0 if pvalues else False
 
-    observed = _observed_n_clusters_links(
-        adj,
-        labels=labels,
-        symmetric=symmetric,
-    )
+    if only_inter and rows.size > 0:
+        u_c = codes[rows]
+        v_c = codes[cols]
+        inter_mask = ((u_c != v_c) | (u_c < 0) | (v_c < 0)) if has_neg else (u_c != v_c)
+        rows = rows[inter_mask]
+        cols = cols[inter_mask]
+        if not unit_weights:
+            data = data[inter_mask]
+
+    u_codes = codes[rows]
+    v_codes = codes[cols]
+    counts = _count_link_matrix(u_codes, v_codes, data, n_clusters, unit_weights, has_neg)
+    if has_neg and u_codes.size > 0 and n_clusters > 0:
+        valid_u = u_codes >= 0
+        row_sums = np.bincount(
+            u_codes[valid_u],
+            weights=None if unit_weights else data[valid_u],
+            minlength=n_clusters,
+        )[:, None].astype(np.float64, copy=False)
+    else:
+        row_sums = counts.sum(axis=1, keepdims=True)
+    total_deg = float(data.sum())
 
     if not pvalues:
-        expected = _expected_n_clusters_links(
-            adj,
-            labels=labels,
-            only_inter=only_inter,
-            symmetric=symmetric,
-        )
+        valid_codes = codes[codes >= 0] if has_neg else codes
+        cell_counts = np.bincount(valid_codes, minlength=n_clusters).astype(np.float64)
+        obs_arr, exp_arr = _stats_from_counts(counts, row_sums, cell_counts, n_obs, total_deg, only_inter, symmetric)
+        observed = pd.DataFrame(obs_arr, columns=cluster_categories, index=cluster_categories)
+        expected = pd.DataFrame(exp_arr, columns=cluster_categories, index=cluster_categories)
     else:
-        counts = np.zeros_like(observed.values)
-        expected = np.zeros_like(observed.values)
-
-        if n_jobs == 1:
-            with tqdm(total=n_perms) as pbar:
-                for _ in range(n_perms):
-                    results = _observed_permuted(adj, labels=labels, observed=observed, symmetric=symmetric)
-                    for permuted, counts_pos, counts_neg in results:
-                        expected += permuted
-                        counts[observed.values > 0] += counts_pos
-                        counts[observed.values < 0] += counts_neg
-                        pbar.update(1)
+        if symmetric:
+            obs_arr = counts
         else:
-            n_batches = (n_perms + batch_size - 1) // batch_size
+            with np.errstate(divide="ignore", invalid="ignore"):
+                obs_arr = np.where(row_sums > 0, counts / row_sums, np.nan)
+        observed = pd.DataFrame(obs_arr, columns=cluster_categories, index=cluster_categories)
 
-            worker = partial(
-                _observed_permuted, adj, labels=labels, observed=observed, symmetric=symmetric, batch_size=batch_size
-            )
-            with ProcessPoolExecutor(max_workers=n_jobs) as executor:
-                with tqdm(total=n_perms) as pbar:
-                    futures = [executor.submit(worker) for _ in range(n_batches)]
+        if n_perms <= 0:
+            exp_arr = np.zeros_like(obs_arr)
+            pval_arr = np.ones_like(obs_arr)
+        else:
+            weights = None if unit_weights else data.astype(np.float64, copy=False)
+            if is_adj_sym and rows.size > 0:
+                self_mask = rows == cols
+                has_self = bool(np.any(self_mask))
+                self_nodes = rows[self_mask] if has_self else None
+                self_weights = weights[self_mask] if (has_self and weights is not None) else None
+                upper_mask = rows < cols
+                rows_use = rows[upper_mask]
+                cols_use = cols[upper_mask]
+                weights_use = weights[upper_mask] if weights is not None else None
+            else:
+                self_nodes = None
+                self_weights = None
+                rows_use = rows
+                cols_use = cols
+                weights_use = weights
 
-                    for future in as_completed(futures):
-                        batch_results = future.result()
-                        for permuted, counts_pos, counts_neg in batch_results:
-                            expected += permuted
-                            counts[observed.values > 0] += counts_pos
-                            counts[observed.values < 0] += counts_neg
-                            pbar.update(1)
-                            if pbar.n >= n_perms:  # Ensure we don't exceed n_perms
-                                break
+            n_workers = (os.cpu_count() or 1) if n_jobs == -1 else max(1, int(n_jobs))
+            n_workers = min(n_workers, n_perms)
+            eff_batch = max(1, int(batch_size))
+            per_worker_budget = max(1, _MAX_BATCH_EDGES // n_workers)
+            seed_seqs = np.random.SeedSequence().spawn(n_workers)
 
-        expected /= n_perms
-        expected = pd.DataFrame(expected, columns=cluster_categories, index=cluster_categories)
+            if n_workers == 1:
+                with tqdm(total=n_perms, disable=True) as pbar:
+                    obs_sum, obs_valid, pval_counts = _run_nhood_perm_chunk(
+                        n_perms,
+                        codes,
+                        rows_use,
+                        cols_use,
+                        weights_use,
+                        n_clusters,
+                        symmetric,
+                        has_neg,
+                        is_adj_sym,
+                        self_nodes,
+                        self_weights,
+                        obs_arr,
+                        eff_batch,
+                        seed_seqs[0],
+                        edge_budget=per_worker_budget,
+                    )
+                    pbar.update(n_perms)
+            else:
+                chunk_size = (n_perms + n_workers - 1) // n_workers
+                chunks = [
+                    min(chunk_size, n_perms - i * chunk_size) for i in range(n_workers) if i * chunk_size < n_perms
+                ]
+                obs_sum = np.zeros((n_clusters, n_clusters), dtype=np.float64)
+                obs_valid = np.zeros((n_clusters, n_clusters), dtype=np.int64)
+                pval_counts = np.zeros((n_clusters, n_clusters), dtype=np.int64)
+                with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
+                    futures = [
+                        executor.submit(
+                            _run_nhood_perm_chunk,
+                            chunk_n,
+                            codes,
+                            rows_use,
+                            cols_use,
+                            weights_use,
+                            n_clusters,
+                            symmetric,
+                            has_neg,
+                            is_adj_sym,
+                            self_nodes,
+                            self_weights,
+                            obs_arr,
+                            eff_batch,
+                            seed_seqs[i],
+                            edge_budget=per_worker_budget,
+                        )
+                        for i, chunk_n in enumerate(chunks)
+                    ]
+                    for future in futures:
+                        c_sum, c_valid, c_pval = future.result()
+                        obs_sum += c_sum
+                        obs_valid += c_valid
+                        pval_counts += c_pval
 
-        emprical_pvalues = pd.DataFrame(1 - (counts / n_perms), columns=observed.columns, index=observed.index)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                exp_arr = np.where(obs_valid > 0, obs_sum / obs_valid, np.nan)
+            pval_arr = 1.0 - (pval_counts / float(n_perms))
 
-    enrichment = np.log2(observed / expected) if log_fold_change else observed - expected
+        expected = pd.DataFrame(exp_arr, columns=cluster_categories, index=cluster_categories)
+        emprical_pvalues = pd.DataFrame(pval_arr, columns=observed.columns, index=observed.index)
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        enrichment = np.log2(observed / expected) if log_fold_change else observed - expected
     if only_inter:
-        diagonal = np.eye(len(cluster_categories), dtype=bool)
+        diagonal = np.eye(n_clusters, dtype=bool)
         observed = observed.mask(diagonal)
         expected = expected.mask(diagonal)
         enrichment = enrichment.mask(diagonal)
@@ -246,22 +578,6 @@ def nhood_enrichment(
         }
 
 
-def _generate_sample_permutations(samples1, samples2, n_perms):
-    """Generator function to yield sample permutations one at a time."""
-    all_samples = np.concatenate((samples1, samples2))
-    n_samples1 = len(samples1)
-
-    for _ in range(n_perms):
-        # Generate one permutation at a time
-        perm = np.random.permutation(all_samples)
-        yield perm[:n_samples1]
-
-
-def _observed_expected_diff_enrichment(enrichments, condition1, condition2):
-    observed = enrichments[condition1] - enrichments[condition2]
-    return observed.loc[enrichments[condition1].index, enrichments[condition1].columns]
-
-
 def _diff_nhood_enrichment(
     labels: pd.Categorical,
     conditions: pd.Categorical,
@@ -273,96 +589,201 @@ def _diff_nhood_enrichment(
     n_jobs: int = 1,
     **nhood_kwargs,
 ):
+    del n_jobs  # Vectorized NumPy batching replaces process-pool spawning.
+    log_fold_change = nhood_kwargs.get("log_fold_change", False)
+    only_inter = nhood_kwargs.get("only_inter", True)
+    symmetric = nhood_kwargs.get("symmetric", False)
+
+    codes, cluster_categories = _categorical_codes_and_categories(labels)
+    n_clusters = len(cluster_categories)
+    has_neg = bool((codes < 0).any())
+
+    cond_codes, cond_categories = _categorical_codes_and_categories(conditions)
+    cond_to_idx = {cat: idx for idx, cat in enumerate(cond_categories)}
+    n_conds = len(cond_categories)
+
+    _, rows, cols, data, unit_weights = _extract_csr_edges(connectivities)
+    if only_inter and rows.size > 0:
+        u_c = codes[rows]
+        v_c = codes[cols]
+        inter_mask = ((u_c != v_c) | (u_c < 0) | (v_c < 0)) if has_neg else (u_c != v_c)
+        rows = rows[inter_mask]
+        cols = cols[inter_mask]
+        if not unit_weights:
+            data = data[inter_mask]
+
+    u_codes = codes[rows]
+    v_codes = codes[cols]
+    valid_edges = (u_codes >= 0) & (v_codes >= 0) if has_neg else slice(None)
+    u_valid = u_codes[valid_edges]
+    v_valid = v_codes[valid_edges]
+    rows_valid = rows[valid_edges]
+    cols_valid = cols[valid_edges]
+    w_valid = None if unit_weights else data[valid_edges]
+
+    # Per-condition cell counts and intra-condition link matrices in one O(N + E) pass.
+    valid_cells = (codes >= 0) & (cond_codes >= 0) if (has_neg or (cond_codes < 0).any()) else (cond_codes >= 0)
+    n_obs_cond = np.bincount(cond_codes[cond_codes >= 0], minlength=n_conds).astype(np.int64)
+    cnt_cond = (
+        np.bincount(cond_codes[valid_cells] * n_clusters + codes[valid_cells], minlength=n_conds * n_clusters)
+        .reshape(n_conds, n_clusters)
+        .astype(np.float64)
+    )
+
+    cond_u = cond_codes[rows_valid]
+    cond_v = cond_codes[cols_valid]
+    same_cond = (cond_u == cond_v) & (cond_u >= 0)
+    if np.any(same_cond):
+        flat_c = cond_u[same_cond] * (n_clusters * n_clusters) + u_valid[same_cond] * n_clusters + v_valid[same_cond]
+        w_c = None if w_valid is None else w_valid[same_cond]
+        m_cond = (
+            np.bincount(flat_c, weights=w_c, minlength=n_conds * n_clusters * n_clusters)
+            .reshape(n_conds, n_clusters, n_clusters)
+            .astype(np.float64)
+        )
+    else:
+        m_cond = np.zeros((n_conds, n_clusters, n_clusters), dtype=np.float64)
+
     enrichments = {}
+    diag = np.arange(n_clusters)
     for condition in condition_groups:
-        condition_mask = conditions == condition
-        if isinstance(condition_mask, pd.Series):
-            condition_mask = condition_mask.values
+        c_idx = cond_to_idx.get(condition)
+        if c_idx is None:
+            enr = np.full((n_clusters, n_clusters), np.nan, dtype=np.float64)
+        else:
+            m_c = m_cond[c_idx]
+            obs_c, exp_c = _stats_from_counts(
+                m_c,
+                m_c.sum(axis=1, keepdims=True),
+                cnt_cond[c_idx],
+                int(n_obs_cond[c_idx]),
+                float(m_c.sum()),
+                only_inter,
+                symmetric,
+            )
+            with np.errstate(divide="ignore", invalid="ignore"):
+                enr = np.log2(obs_c / exp_c) if log_fold_change else obs_c - exp_c
+            if only_inter:
+                enr[diag, diag] = np.nan
+        enrichments[condition] = pd.DataFrame(enr, columns=cluster_categories, index=cluster_categories)
 
-        labels_condition = labels[condition_mask]
-        labels_condition = labels_condition.cat.set_categories(labels.cat.categories)
+    if pvalues:
+        # Factorize libraries; reserve slot L for any missing (NaN) library so complement totals stay exact.
+        lib_codes_raw, _ = pd.factorize(libraries, sort=False)
+        n_libs_valid = int(lib_codes_raw.max()) + 1 if lib_codes_raw.size > 0 else 0
+        has_nan_lib = bool((lib_codes_raw < 0).any())
+        n_lib_slots = n_libs_valid + (1 if has_nan_lib else 0)
+        lib_codes = np.where(lib_codes_raw >= 0, lib_codes_raw, n_libs_valid) if has_nan_lib else lib_codes_raw
 
-        connectivities_condition = connectivities[condition_mask, :][:, condition_mask]
+        n_obs_lib = np.bincount(lib_codes, minlength=n_lib_slots).astype(np.float64)
+        valid_cell_lib = codes >= 0 if has_neg else slice(None)
+        cnt_lib = (
+            np.bincount(
+                lib_codes[valid_cell_lib] * n_clusters + codes[valid_cell_lib], minlength=n_lib_slots * n_clusters
+            )
+            .reshape(n_lib_slots, n_clusters)
+            .astype(np.float64)
+        )
 
-        enrichments[condition] = _nhood_enrichment(connectivities_condition, labels_condition, **nhood_kwargs)[
-            "enrichment"
-        ]
+        lib_u = lib_codes[rows_valid]
+        lib_v = lib_codes[cols_valid]
+        all_intra_lib = bool(np.all(lib_u == lib_v)) if rows_valid.size > 0 else True
+        if all_intra_lib:
+            if rows_valid.size > 0:
+                flat_l = lib_u * (n_clusters * n_clusters) + u_valid * n_clusters + v_valid
+                m_lib = (
+                    np.bincount(flat_l, weights=w_valid, minlength=n_lib_slots * n_clusters * n_clusters)
+                    .reshape(n_lib_slots, n_clusters, n_clusters)
+                    .astype(np.float64)
+                )
+            else:
+                m_lib = np.zeros((n_lib_slots, n_clusters, n_clusters), dtype=np.float64)
+            m_lib_pair = None
+            n_obs_total = float(n_obs_lib.sum())
+            cnt_total = cnt_lib.sum(axis=0)
+            m_total = m_lib.sum(axis=0)
+        else:
+            flat_lp = (
+                lib_u * (n_lib_slots * n_clusters * n_clusters)
+                + lib_v * (n_clusters * n_clusters)
+                + u_valid * n_clusters
+                + v_valid
+            )
+            m_lib_pair = (
+                np.bincount(flat_lp, weights=w_valid, minlength=n_lib_slots * n_lib_slots * n_clusters * n_clusters)
+                .reshape(n_lib_slots, n_lib_slots, n_clusters, n_clusters)
+                .astype(np.float64)
+            )
+            m_lib = None
 
     result = {}
-    condition_pairs = combinations(condition_groups, 2)
+    rng = np.random.default_rng() if pvalues else None
 
-    for condition1, condition2 in condition_pairs:
-        observed_diff_enrichment = _observed_expected_diff_enrichment(enrichments, condition1, condition2)
+    for condition1, condition2 in combinations(condition_groups, 2):
+        observed_diff_enrichment = enrichments[condition1] - enrichments[condition2]
         result_key = f"{condition1}_{condition2}"
         result[result_key] = {"enrichment": observed_diff_enrichment}
 
         if pvalues:
-            result[result_key]["pvalue_counts"] = np.zeros_like(observed_diff_enrichment.values)
+            obs_arr = observed_diff_enrichment.to_numpy(dtype=np.float64)
+            pval_counts = np.zeros_like(obs_arr)
+            c1_idx = cond_to_idx.get(condition1, -1)
+            c2_idx = cond_to_idx.get(condition2, -1)
+            s1_libs = (
+                np.unique(lib_codes[(cond_codes == c1_idx) & (lib_codes < n_libs_valid)])
+                if c1_idx >= 0
+                else np.empty(0, dtype=np.intp)
+            )
+            s2_libs = (
+                np.unique(lib_codes[(cond_codes == c2_idx) & (lib_codes < n_libs_valid)])
+                if c2_idx >= 0
+                else np.empty(0, dtype=np.intp)
+            )
+            n1 = s1_libs.size
+            all_libs = np.concatenate((s1_libs, s2_libs))
 
-            samples1 = libraries[conditions == condition1].unique()
-            samples2 = libraries[conditions == condition2].unique()
+            if n_perms > 0 and all_libs.size > 0:
+                p_all = np.empty((n_perms, all_libs.size), dtype=np.intp)
+                p_all[:] = all_libs
+                rng.permuted(p_all, axis=1, out=p_all)
+                p_s1 = p_all[:, :n1]
 
-            sample_perm_generator = _generate_sample_permutations(samples1, samples2, n_perms)
+                in_g1 = np.zeros((n_perms, n_lib_slots), dtype=bool)
+                if n1 > 0:
+                    in_g1[np.arange(n_perms)[:, None], p_s1] = True
+                in_g0 = ~in_g1
 
-            if n_jobs == 1:
-                with tqdm(total=n_perms) as pbar:
-                    for samples_condition1_permuted in sample_perm_generator:
-                        condition_permuted = pd.Categorical(libraries.isin(samples_condition1_permuted).astype(int))
-                        expected_diff_enrichment = _diff_nhood_enrichment(
-                            labels=labels,
-                            conditions=condition_permuted,
-                            condition_groups=[0, 1],
-                            libraries=libraries,
-                            connectivities=connectivities,
-                            pvalues=False,
-                            **nhood_kwargs,
-                        )["0_1"]["enrichment"]
+                g1_f = in_g1.astype(np.float64)
+                n_1 = g1_f @ n_obs_lib
+                cnt_1 = g1_f @ cnt_lib
+                if all_intra_lib:
+                    n_0 = n_obs_total - n_1
+                    cnt_0 = cnt_total[None, :] - cnt_1
+                    m_1 = np.tensordot(g1_f, m_lib, axes=(1, 0))
+                    m_0 = m_total[None, :, :] - m_1
+                else:
+                    g0_f = in_g0.astype(np.float64)
+                    n_0 = g0_f @ n_obs_lib
+                    cnt_0 = g0_f @ cnt_lib
+                    m_1 = np.einsum("pl,pm,lmab->pab", g1_f, g1_f, m_lib_pair)
+                    m_0 = np.einsum("pl,pm,lmab->pab", g0_f, g0_f, m_lib_pair)
 
-                        counts_pos = (
-                            expected_diff_enrichment.values[observed_diff_enrichment.values > 0]
-                            < observed_diff_enrichment.values[observed_diff_enrichment.values > 0]
-                        )
-                        counts_neg = (
-                            expected_diff_enrichment.values[observed_diff_enrichment.values < 0]
-                            > observed_diff_enrichment.values[observed_diff_enrichment.values < 0]
-                        )
+                deg_1 = m_1.sum(axis=(1, 2))
+                deg_0 = m_0.sum(axis=(1, 2))
+                enr_0 = _stats_from_counts_batch(m_0, cnt_0, n_0, deg_0, log_fold_change, only_inter, symmetric)
+                enr_1 = _stats_from_counts_batch(m_1, cnt_1, n_1, deg_1, log_fold_change, only_inter, symmetric)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    diff_perms = enr_0 - enr_1
 
-                        result[result_key]["pvalue_counts"][observed_diff_enrichment.values > 0] += counts_pos
-                        result[result_key]["pvalue_counts"][observed_diff_enrichment.values < 0] += counts_neg
-                        pbar.update(1)
-            else:
-                worker = partial(
-                    _diff_nhood_enrichment,
-                    labels=labels,
-                    condition_groups=[0, 1],
-                    libraries=libraries,
-                    connectivities=connectivities,
-                    pvalues=False,
-                    **nhood_kwargs,
-                )
-                with ProcessPoolExecutor(max_workers=n_jobs) as executor:
-                    with tqdm(total=n_perms) as pbar:
-                        futures = []
-                        for _ in range(n_perms):
-                            condition_permuted = pd.Categorical(libraries.isin(next(sample_perm_generator)).astype(int))
-                            futures.append(executor.submit(worker, conditions=condition_permuted))
+                pos = obs_arr > 0
+                neg = obs_arr < 0
+                if np.any(pos):
+                    pval_counts[pos] = (diff_perms[:, pos] < obs_arr[None, pos]).sum(axis=0)
+                if np.any(neg):
+                    pval_counts[neg] = (diff_perms[:, neg] > obs_arr[None, neg]).sum(axis=0)
 
-                        for future in as_completed(futures):
-                            future_result = future.result()
-                            expected_diff_enrichment = future_result["0_1"]["enrichment"]
+            result[result_key]["pvalue_counts"] = pval_counts
 
-                            counts_pos = (
-                                expected_diff_enrichment.values[observed_diff_enrichment.values > 0]
-                                < observed_diff_enrichment.values[observed_diff_enrichment.values > 0]
-                            )
-                            counts_neg = (
-                                expected_diff_enrichment.values[observed_diff_enrichment.values < 0]
-                                > observed_diff_enrichment.values[observed_diff_enrichment.values < 0]
-                            )
-
-                            result[result_key]["pvalue_counts"][observed_diff_enrichment.values > 0] += counts_pos
-                            result[result_key]["pvalue_counts"][observed_diff_enrichment.values < 0] += counts_neg
-                            pbar.update(1)
     return result
 
 

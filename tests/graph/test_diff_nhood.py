@@ -1,5 +1,7 @@
 import numpy as np
+import pandas as pd
 import pytest
+import scipy.sparse as sps
 from anndata import AnnData
 
 import cellcharter as cc
@@ -107,3 +109,73 @@ class TestDiffNhoodEnrichment:
         assert key not in codex_adata.uns
         assert isinstance(result, dict)
         assert len(result) > 0
+
+    @pytest.mark.parametrize("cross_library", [False, True])
+    def test_three_conditions_unequal_libs_and_cross_edges(self, cross_library: bool):
+        rng = np.random.default_rng(23)
+        lib_sizes = [30, 40, 35, 45, 50]
+        n_obs = sum(lib_sizes)
+        libs = np.repeat([f"lib_{i}" for i in range(5)], lib_sizes)
+        # Unequal library counts across 3 conditions: c0 (2 libs), c1 (1 lib), c2 (2 libs).
+        cond_map = {"lib_0": "c0", "lib_1": "c0", "lib_2": "c1", "lib_3": "c2", "lib_4": "c2"}
+        conds = [cond_map[lib] for lib in libs]
+        clusters = rng.integers(0, 3, size=n_obs).astype(str)
+
+        if cross_library:
+            u = rng.integers(0, n_obs, size=600)
+            v = rng.integers(0, n_obs, size=600)
+        else:
+            us, vs = [], []
+            offset = 0
+            for sz in lib_sizes:
+                us.append(offset + rng.integers(0, sz, size=120))
+                vs.append(offset + rng.integers(0, sz, size=120))
+                offset += sz
+            u = np.concatenate(us)
+            v = np.concatenate(vs)
+
+        adj = sps.csr_matrix((np.ones(len(u), dtype=np.float32), (u, v)), shape=(n_obs, n_obs))
+        adj = ((adj + adj.T) > 0).astype(np.float32)
+
+        ad_obj = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(clusters),
+                    "condition": pd.Categorical(conds, categories=["c0", "c1", "c2"]),
+                    "library_id": pd.Categorical(libs),
+                }
+            ),
+            obsp={"spatial_connectivities": adj},
+        )
+
+        res = cc.gr.diff_nhood_enrichment(
+            ad_obj,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            pvalues=True,
+            n_perms=40,
+            only_inter=True,
+            symmetric=False,
+            copy=True,
+        )
+        assert set(res.keys()) == {"c0_c1", "c0_c2", "c1_c2"}
+
+        # Exact observed differential enrichment check against per-condition nhood_enrichment.
+        cond_enr = {}
+        for cond in ["c0", "c1", "c2"]:
+            sub = ad_obj[ad_obj.obs["condition"] == cond].copy()
+            cond_enr[cond] = cc.gr.nhood_enrichment(
+                sub, cluster_key="cluster", only_inter=True, symmetric=False, pvalues=False, copy=True
+            )["enrichment"]
+
+        for c1, c2 in [("c0", "c1"), ("c0", "c2"), ("c1", "c2")]:
+            pair = res[f"{c1}_{c2}"]
+            expected_diff = (cond_enr[c1] - cond_enr[c2]).to_numpy()
+            np.testing.assert_allclose(
+                pair["enrichment"].to_numpy(), expected_diff, rtol=1e-12, atol=1e-12, equal_nan=True
+            )
+            pv = pair["pvalue"].to_numpy()
+            assert np.all(np.isfinite(pv))
+            assert np.all((pv >= 0.0) & (pv <= 1.0))
