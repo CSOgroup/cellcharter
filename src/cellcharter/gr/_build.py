@@ -11,6 +11,36 @@ from squidpy._docs import d
 from cellcharter.gr._utils import _assert_connectivity_key
 
 
+def _label_codes(labels: pd.Series | pd.Categorical) -> np.ndarray:
+    if isinstance(labels, pd.Categorical):
+        return np.asarray(labels.codes, dtype=np.intp)
+    if hasattr(labels, "cat"):
+        return labels.cat.codes.to_numpy(dtype=np.intp, copy=False)
+    codes, _ = pd.factorize(labels, sort=False)
+    return codes.astype(np.intp, copy=False)
+
+
+def _compact_csr(adjacency: sps.spmatrix | sps.sparray, keep_edges: np.ndarray) -> None:
+    keep = keep_edges & (adjacency.data != 0)
+    indptr = adjacency.indptr
+    cumsum = np.empty(keep.size + 1, dtype=indptr.dtype)
+    cumsum[0] = 0
+    np.cumsum(keep, out=cumsum[1:])
+    adjacency.data = adjacency.data[keep]
+    adjacency.indices = adjacency.indices[keep]
+    adjacency.indptr = cumsum[indptr]
+
+
+def _same_csr_structure(mat1: sps.spmatrix | sps.sparray, mat2: sps.spmatrix | sps.sparray) -> bool:
+    return (
+        mat1.format == "csr"
+        and mat2.format == "csr"
+        and mat1.nnz == mat2.nnz
+        and np.array_equal(mat1.indptr, mat2.indptr)
+        and np.array_equal(mat1.indices, mat2.indices)
+    )
+
+
 @d.dedent
 def remove_long_links(
     adata: AnnData,
@@ -62,12 +92,25 @@ def remove_long_links(
     if copy:
         conns, dists = conns.copy(), dists.copy()
 
-    threshold = np.percentile(np.array(dists[dists != 0]).squeeze(), distance_percentile)
-    conns[dists > threshold] = 0
-    dists[dists > threshold] = 0
+    nonzeros = dists.data[dists.data != 0]
+    threshold = float(np.percentile(nonzeros, distance_percentile)) if nonzeros.size > 0 else 0.0
+    too_long = dists.data > threshold
 
-    conns.eliminate_zeros()
-    dists.eliminate_zeros()
+    if _same_csr_structure(conns, dists):
+        conns.data[too_long] = 0
+        dists.data[too_long] = 0
+        conns.eliminate_zeros()
+        dists.eliminate_zeros()
+    else:
+        if dists.format == "csr":
+            mask_cls = sps.csr_array if isinstance(conns, sps.sparray) else sps.csr_matrix
+            mask = mask_cls((too_long, dists.indices.copy(), dists.indptr.copy()), shape=dists.shape)
+            conns[mask] = 0
+        else:
+            conns[dists > threshold] = 0
+        dists.data[too_long] = 0
+        conns.eliminate_zeros()
+        dists.eliminate_zeros()
 
     if copy:
         return conns, dists
@@ -76,16 +119,20 @@ def remove_long_links(
 
 
 def _remove_intra_cluster_links(labels, adjacency):
-    target_labels = np.array(labels.iloc[adjacency.indices])
-    source_labels = np.array(
-        labels.iloc[np.repeat(np.arange(adjacency.indptr.shape[0] - 1), np.diff(adjacency.indptr))]
-    )
+    codes = _label_codes(labels)
+    if adjacency.format == "csr":
+        row_codes = np.repeat(codes, np.diff(adjacency.indptr))
+        col_codes = codes[adjacency.indices]
+        keep_edges = (row_codes != col_codes) | (row_codes < 0)
+        _compact_csr(adjacency, keep_edges)
+        return adjacency
 
-    inter_cluster_mask = (source_labels != target_labels).astype(int)
-
-    adjacency.data *= inter_cluster_mask
+    coo = adjacency.tocoo()
+    row_codes = codes[coo.row]
+    col_codes = codes[coo.col]
+    keep_edges = (row_codes != col_codes) | (row_codes < 0)
+    adjacency.data *= keep_edges.astype(adjacency.data.dtype, copy=False)
     adjacency.eliminate_zeros()
-
     return adjacency
 
 
@@ -132,24 +179,39 @@ def remove_intra_cluster_links(
 
     conns = adata.obsp[connectivity_key].copy() if copy else adata.obsp[connectivity_key]
     dists = adata.obsp[distances_key].copy() if copy else adata.obsp[distances_key]
+    codes = _label_codes(adata.obs[cluster_key])
 
-    conns, dists = (_remove_intra_cluster_links(adata.obs[cluster_key], adjacency) for adjacency in [conns, dists])
+    if _same_csr_structure(conns, dists):
+        row_codes = np.repeat(codes, np.diff(conns.indptr))
+        col_codes = codes[conns.indices]
+        keep_edges = (row_codes != col_codes) | (row_codes < 0)
+        _compact_csr(conns, keep_edges)
+        _compact_csr(dists, keep_edges)
+    else:
+        labels = adata.obs[cluster_key]
+        conns = _remove_intra_cluster_links(labels, conns)
+        dists = _remove_intra_cluster_links(labels, dists)
 
     if copy:
         return conns, dists
 
 
-def _connected_components(adj: sps.spmatrix, min_cells: int = 250, count: int = 0) -> np.ndarray:
+def _connected_components(adj: sps.spmatrix, min_cells: int = 250, count: int = 0) -> tuple[np.ndarray, int]:
     n_components, labels = sps.csgraph.connected_components(adj, return_labels=True)
-    components, counts = np.unique(labels, return_counts=True)
+    if labels.size == 0:
+        return labels, 0
+    counts = np.bincount(labels, minlength=n_components)
+    valid_ids = np.flatnonzero(counts >= min_cells)
+    if valid_ids.size == 0:
+        return np.full(labels.shape, -1, dtype=np.intp), 0
 
-    small_components = components[counts < min_cells]
-    small_components_idxs = np.isin(labels, small_components)
+    first_node = np.empty(n_components, dtype=np.intp)
+    first_node[labels[::-1]] = np.arange(labels.size - 1, -1, -1, dtype=np.intp)
+    valid_ids = valid_ids[np.argsort(first_node[valid_ids], kind="mergesort")]
 
-    labels[small_components_idxs] = -1
-    labels[~small_components_idxs] = pd.factorize(labels[~small_components_idxs])[0] + count
-
-    return labels, (n_components - len(small_components))
+    remap = np.full(n_components, -1, dtype=np.intp)
+    remap[valid_ids] = np.arange(valid_ids.size, dtype=np.intp) + count
+    return remap[labels], int(valid_ids.size)
 
 
 @d.dedent
@@ -184,34 +246,57 @@ def connected_components(
         - :attr:`anndata.AnnData.obs` ``['{{out_key}}']`` - - the above mentioned :class:`numpy.ndarray`.
     """
     connectivity_key = Key.obsp.spatial_conn(connectivity_key)
-    output = pd.Series(index=adata.obs.index, dtype="object")
-
-    count = 0
+    adj = adata.obsp[connectivity_key]
+    n_obs = adata.n_obs
 
     if cluster_key is not None:
-        cluster_values = adata.obs[cluster_key].unique()
+        # Preserve exact unique() insertion order so component IDs "0", "1", ... match per-cluster iteration.
+        codes, _ = pd.factorize(adata.obs[cluster_key], sort=False)
+        codes = codes.astype(np.intp, copy=False)
+        adj_csr = adj if adj.format == "csr" else adj.tocsr()
+        row_codes = np.repeat(codes, np.diff(adj_csr.indptr))
+        col_codes = codes[adj_csr.indices]
+        intra_mask = (row_codes == col_codes) & (row_codes >= 0) & (adj_csr.data != 0)
 
-        for cluster in cluster_values:
-            adata_cluster = adata[adata.obs[cluster_key] == cluster]
+        cumsum = np.empty(intra_mask.size + 1, dtype=adj_csr.indptr.dtype)
+        cumsum[0] = 0
+        np.cumsum(intra_mask, out=cumsum[1:])
+        intra_indices = adj_csr.indices[intra_mask]
+        intra_indptr = cumsum[adj_csr.indptr]
+        intra_data = np.ones(intra_indices.size, dtype=bool)
+        adj_intra = sps.csr_matrix((intra_data, intra_indices, intra_indptr), shape=(n_obs, n_obs))
 
-            labels, n_components = _connected_components(
-                adj=adata_cluster.obsp[connectivity_key], min_cells=min_cells, count=count
-            )
-            output[adata.obs[cluster_key] == cluster] = labels
-            count += n_components
+        n_comps, sub_labels = sps.csgraph.connected_components(adj_intra, return_labels=True)
+        if n_obs > 0:
+            counts = np.bincount(sub_labels, minlength=n_comps)
+            valid_ids = np.flatnonzero(counts >= min_cells)
+            if valid_ids.size > 0:
+                first_node = np.empty(n_comps, dtype=np.intp)
+                first_node[sub_labels[::-1]] = np.arange(n_obs - 1, -1, -1, dtype=np.intp)
+                comp_clusters = codes[first_node[valid_ids]]
+                keep = comp_clusters >= 0
+                valid_ids = valid_ids[keep]
+                comp_clusters = comp_clusters[keep]
+                comp_first = first_node[valid_ids]
+                # Order by (cluster insertion index, earliest node index within cluster).
+                order = np.lexsort((comp_first, comp_clusters))
+                valid_ids = valid_ids[order]
+
+                comp_map = np.full(n_comps, -1, dtype=np.intp)
+                comp_map[valid_ids] = np.arange(valid_ids.size, dtype=np.intp)
+                final_codes = comp_map[sub_labels]
+            else:
+                final_codes = np.full(n_obs, -1, dtype=np.intp)
+        else:
+            final_codes = np.empty(0, dtype=np.intp)
+        n_valid = int((final_codes >= 0).any() and (final_codes.max() + 1) or 0)
     else:
-        labels, n_components = _connected_components(
-            adj=adata.obsp[connectivity_key],
-            min_cells=min_cells,
-        )
-        output.loc[:] = labels
+        final_codes, n_valid = _connected_components(adj=adj, min_cells=min_cells)
 
-    output = output.astype(str).astype("category")
-    output[output == "-1"] = np.nan
-    output = output.cat.remove_unused_categories()
-    output = output.cat.reorder_categories(sorted(output.cat.categories, key=lambda x: int(x)))
+    categories = [str(i) for i in range(n_valid)]
+    categorical = pd.Categorical.from_codes(final_codes, categories=categories)
 
     if copy:
-        return output.values
+        return categorical
 
-    adata.obs[out_key] = output
+    adata.obs[out_key] = pd.Series(categorical, index=adata.obs.index)

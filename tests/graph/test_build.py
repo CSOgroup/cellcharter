@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 import scipy.sparse as sps
 import squidpy as sq
 from anndata import AnnData
@@ -210,3 +211,143 @@ class TestConnectedComponents:
 
             # Check that all cells in the component are in the same cluster
             assert len(codex_adata.obs["cluster_cellcharter"][codex_adata.obs["component"] == component].unique()) == 1
+
+    @pytest.mark.parametrize("container", [sps.csr_matrix, sps.csr_array])
+    @pytest.mark.parametrize("mismatched", [False, True])
+    def test_remove_long_links_containers_and_mismatched_sparsity(self, container, mismatched: bool):
+        conns_dense = np.array(
+            [
+                [0.0, 1.0, 1.0, 0.0],
+                [1.0, 0.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0, 1.0],
+                [0.0, 1.0, 1.0, 0.0],
+            ]
+        )
+        dists_dense = np.array(
+            [
+                [0.0, 1.0, 5.0, 0.0],
+                [1.0, 0.0, 2.0, 6.0],
+                [5.0, 2.0, 0.0, 3.0],
+                [0.0, 6.0, 3.0, 0.0],
+            ]
+        )
+        conns = container(conns_dense)
+        if mismatched:
+            # Extra explicit zero and extra entry in conns so (indptr, indices) differ from dists.
+            conns = container(np.ones((4, 4)) - np.eye(4))
+        dists = container(dists_dense)
+
+        ad_obj = AnnData(
+            X=np.zeros((4, 1), dtype=np.float32),
+            obsp={"spatial_connectivities": conns, "spatial_distances": dists},
+            uns={"spatial_neighbors": {"params": {}}},
+        )
+        c_copy, d_copy = cc.gr.remove_long_links(ad_obj, distance_percentile=50.0, copy=True)
+        assert type(c_copy) is container
+        assert type(d_copy) is container
+        assert (d_copy.toarray() <= np.percentile([1.0, 2.0, 3.0, 5.0, 6.0], 50.0)).all()
+        assert np.array_equal(ad_obj.obsp["spatial_distances"].toarray(), dists_dense)
+
+        cc.gr.remove_long_links(ad_obj, distance_percentile=50.0, copy=False)
+        np.testing.assert_allclose(ad_obj.obsp["spatial_distances"].toarray(), d_copy.toarray())
+        np.testing.assert_allclose(ad_obj.obsp["spatial_connectivities"].toarray(), c_copy.toarray())
+
+    @pytest.mark.parametrize("categorical", [False, True])
+    @pytest.mark.parametrize("mismatched", [False, True])
+    def test_remove_intra_cluster_links_nan_zeros_and_mismatch(self, categorical: bool, mismatched: bool):
+        raw = np.array(["a", "a", "b", "b", np.nan], dtype=object)
+        obs = pd.DataFrame({"cluster": pd.Categorical(raw) if categorical else pd.Series(raw, dtype=object)})
+        conns = sps.csr_matrix(
+            np.array(
+                [
+                    [0.0, 1.0, 1.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0, 1.0, 0.0],
+                    [1.0, 0.0, 0.0, 1.0, 1.0],
+                    [0.0, 1.0, 1.0, 0.0, 0.0],
+                    [1.0, 0.0, 1.0, 0.0, 1.0],
+                ]
+            )
+        )
+        dists = conns * 2.0
+        if mismatched:
+            dists[0, 3] = 3.0
+        conns.data[0] = 0.0  # explicit stored zero
+
+        ad_obj = AnnData(
+            X=np.zeros((5, 1), dtype=np.float32),
+            obs=obs,
+            obsp={"spatial_connectivities": conns.copy(), "spatial_distances": dists.copy()},
+        )
+        c_res, d_res = cc.gr.remove_intra_cluster_links(ad_obj, cluster_key="cluster", copy=True)
+
+        # Reference matching upstream NaN behavior (NaN != x and NaN != NaN are True).
+        def ref_remove(labels_s, mat):
+            r = np.repeat(np.arange(mat.shape[0]), np.diff(mat.indptr))
+            c = mat.indices
+            mask = (np.asarray(labels_s.iloc[r]) != np.asarray(labels_s.iloc[c])).astype(int)
+            out = mat.copy()
+            out.data *= mask
+            out.eliminate_zeros()
+            return out
+
+        np.testing.assert_allclose(c_res.toarray(), ref_remove(ad_obj.obs["cluster"], conns).toarray())
+        np.testing.assert_allclose(d_res.toarray(), ref_remove(ad_obj.obs["cluster"], dists).toarray())
+
+    @pytest.mark.parametrize("categorical", [False, True])
+    def test_connected_components_matches_naive_label_by_label(self, categorical: bool):
+        rng = np.random.default_rng(31)
+        n_obs = 40
+        clusters = np.array(["b", "a", "c", None], dtype=object)[rng.choice([0, 1, 2, 0, 1, 3], size=n_obs)]
+        # Build graph with multiple components per cluster and some cross-cluster edges.
+        u = rng.integers(0, n_obs, size=90)
+        v = rng.integers(0, n_obs, size=90)
+        adj = sps.csr_matrix((np.ones(len(u), dtype=np.float32), (u, v)), shape=(n_obs, n_obs))
+        adj = ((adj + adj.T) > 0).astype(np.float32)
+
+        obs = pd.DataFrame({"cluster": pd.Categorical(clusters) if categorical else pd.Series(clusters, dtype=object)})
+        ad_fast = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32), obs=obs, obsp={"spatial_connectivities": adj.copy()}
+        )
+        comp_copy = cc.gr.connected_components(ad_fast, cluster_key="cluster", min_cells=3, copy=True)
+        cc.gr.connected_components(ad_fast, cluster_key="cluster", min_cells=3, copy=False)
+
+        # Exact naive per-cluster reference from upstream logic.
+        ref_out = pd.Series(index=ad_fast.obs.index, dtype="object")
+        count = 0
+        for cl in ad_fast.obs["cluster"].unique():
+            mask = ad_fast.obs["cluster"] == cl
+            sub_adj = ad_fast[mask].obsp["spatial_connectivities"]
+            n_c, lbls = sps.csgraph.connected_components(sub_adj, return_labels=True)
+            comps, cnts = np.unique(lbls, return_counts=True)
+            small = comps[cnts < 3]
+            small_idx = np.isin(lbls, small)
+            lbls[small_idx] = -1
+            lbls[~small_idx] = pd.factorize(lbls[~small_idx])[0] + count
+            ref_out[mask] = lbls
+            count += n_c - len(small)
+        ref_out = ref_out.astype(str).astype("category")
+        ref_out[ref_out == "-1"] = np.nan
+        ref_out = ref_out.cat.remove_unused_categories()
+        ref_out = ref_out.cat.reorder_categories(sorted(ref_out.cat.categories, key=lambda x: int(x)))
+
+        def assert_cat_equal(actual, desired):
+            a = np.asarray(actual, dtype=object)
+            d = np.asarray(desired, dtype=object)
+            np.testing.assert_array_equal(pd.isna(a), pd.isna(d))
+            np.testing.assert_array_equal(a[~pd.isna(a)], d[~pd.isna(d)])
+
+        assert_cat_equal(comp_copy, ref_out.values)
+        assert_cat_equal(ad_fast.obs["component"], ref_out)
+
+        # cluster_key=None with min_cells filtering.
+        comp_none = cc.gr.connected_components(ad_fast, cluster_key=None, min_cells=5, copy=True)
+        n_c_all, lbls_all = sps.csgraph.connected_components(adj, return_labels=True)
+        comps, cnts = np.unique(lbls_all, return_counts=True)
+        small = comps[cnts < 5]
+        small_idx = np.isin(lbls_all, small)
+        lbls_all[small_idx] = -1
+        lbls_all[~small_idx] = pd.factorize(lbls_all[~small_idx])[0]
+        ref_none = pd.Series(lbls_all).astype(str).astype("category")
+        ref_none[ref_none == "-1"] = np.nan
+        ref_none = ref_none.cat.remove_unused_categories()
+        assert_cat_equal(comp_none, ref_none.values)
