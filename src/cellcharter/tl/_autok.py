@@ -182,8 +182,16 @@ class ClusterAutoK:
 
             for k in tqdm(fit_n_clusters, disable=(len(fit_n_clusters) == 1)):
                 clustering = self.model_class(n_clusters=k, random_state=run_seeds[i], **self.model_params)
-                clustering.fit(fit_X)
-                new_labels[k] = clustering.predict(fit_X)
+                if (
+                    isinstance(clustering, cc.tl.GaussianMixture)
+                    and type(clustering).fit is cc.tl.GaussianMixture.fit
+                    and type(clustering).predict is cc.tl.GaussianMixture.predict
+                    and type(clustering).predict_proba is TorchGaussianMixture.predict_proba
+                ):
+                    new_labels[k] = clustering.fit_predict(fit_X)
+                else:
+                    clustering.fit(fit_X)
+                    new_labels[k] = clustering.predict(fit_X)
 
                 if (k not in self.best_models.keys()) or (clustering.nll_ < self.best_models[k].nll_):
                     self.best_models[k] = clustering

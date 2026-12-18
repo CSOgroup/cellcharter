@@ -207,3 +207,19 @@ class TestClusterAutoK:
         assert all(data is first for _, data in seen)
         # On CPU, the prepared data borrows the float32 representation instead of copying it.
         assert np.shares_memory(first.tensor.numpy(), adata.obsm["X_rep"])
+
+    def test_autok_uses_fit_predict_for_unmodified_gmm(self, monkeypatch):
+        adata = self._blobs_adata()
+        calls = []
+        orig_fit_predict = cc.tl.GaussianMixture.fit_predict
+
+        def tracked_fit_predict(self, data):
+            calls.append(self.n_clusters)
+            return orig_fit_predict(self, data)
+
+        monkeypatch.setattr(cc.tl.GaussianMixture, "fit_predict", tracked_fit_predict)
+        autok = cc.tl.ClusterAutoK(n_clusters=(2, 3), max_runs=2, model_params=self._model_params())
+        autok.fit(adata, use_rep="X_rep")
+
+        # 4 K values (1, 2, 3, 4) x 2 runs = 8 fit_predict calls.
+        assert len(calls) == 8

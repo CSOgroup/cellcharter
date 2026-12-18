@@ -156,3 +156,54 @@ class TestGaussianMixture:
         gmm.fit(X)
 
         assert calls == ["get", ("seed", 0), ("set", state)]
+
+    def test_fit_predict_matches_fit_then_predict_and_preserves_rng(self):
+        X = self._data()
+
+        def seed():
+            random.seed(77)
+            np.random.seed(77)
+            torch.manual_seed(77)
+
+        def draw():
+            return random.random(), np.random.rand(), torch.rand(1).item()
+
+        gmm_ref = cc.tl.GaussianMixture(n_clusters=8, random_state=42, accelerator="cpu", enable_progress_bar=False)
+        gmm_ref.fit(X)
+        expected_labels = gmm_ref.predict(X)
+
+        seed()
+        expected_rng = draw()
+        seed()
+        gmm_fp = cc.tl.GaussianMixture(n_clusters=8, random_state=42, accelerator="cpu", enable_progress_bar=False)
+        fp_labels = gmm_fp.fit_predict(X)
+        assert draw() == expected_rng
+
+        assert isinstance(fp_labels, np.ndarray)
+        np.testing.assert_array_equal(fp_labels, expected_labels)
+        assert np.isclose(gmm_fp.nll_, gmm_ref.nll_, atol=1e-6)
+
+    def test_fit_predict_cholesky_retry(self, monkeypatch):
+        X = self._data()
+        gmm = cc.tl.GaussianMixture(
+            n_clusters=8,
+            covariance_regularization=1e-6,
+            random_state=0,
+            accelerator="cpu",
+            enable_progress_bar=False,
+        )
+        orig_fit_with_runtime = gmm._fit_with_runtime
+        attempts = 0
+
+        def fail_once(data, *, return_labels: bool):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise torch._C._LinAlgError("singular matrix")
+            return orig_fit_with_runtime(data, return_labels=return_labels)
+
+        monkeypatch.setattr(gmm, "_fit_with_runtime", fail_once)
+        labels = gmm.fit_predict(X)
+        assert attempts == 2
+        assert labels.shape == (X.shape[0],)
+        assert np.isclose(gmm.covariance_regularization, 1e-5)
