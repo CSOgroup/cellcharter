@@ -325,9 +325,10 @@ class TestConnectedComponents:
             lbls[~small_idx] = pd.factorize(lbls[~small_idx])[0] + count
             ref_out[mask] = lbls
             count += n_c - len(small)
-        ref_out = ref_out.astype(str).astype("category")
-        ref_out[ref_out == "-1"] = np.nan
-        ref_out = ref_out.cat.remove_unused_categories()
+        missing = ref_out.isna() | (ref_out == -1)
+        ref_out = (
+            ref_out.where(~missing, np.nan).map(lambda x: str(int(x)) if pd.notna(x) else np.nan).astype("category")
+        )
         ref_out = ref_out.cat.reorder_categories(sorted(ref_out.cat.categories, key=lambda x: int(x)))
 
         def assert_cat_equal(actual, desired):
@@ -367,3 +368,25 @@ class TestConnectedComponents:
         comp_all = cc.gr.connected_components(ad_obj, cluster_key=None, min_cells=2, copy=True)
         assert comp_cl[0] == "0" and comp_cl[1] == "0" and pd.isna(comp_cl[2])
         assert comp_all[0] == "0" and comp_all[1] == "0" and pd.isna(comp_all[2])
+
+    def test_connected_components_dense_connectivity(self):
+        rng = np.random.default_rng(17)
+        n_obs = 24
+        u = rng.integers(0, n_obs, size=50)
+        v = rng.integers(0, n_obs, size=50)
+        adj = sps.csr_matrix((np.ones(u.size, dtype=np.float32), (u, v)), shape=(n_obs, n_obs))
+        adj = ((adj + adj.T) > 0).astype(np.float32)
+
+        obs = pd.DataFrame({"cluster": pd.Categorical(rng.choice(["a", "b"], size=n_obs))})
+        ad_sparse = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32), obs=obs.copy(), obsp={"spatial_connectivities": adj}
+        )
+        ad_dense = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32), obs=obs.copy(), obsp={"spatial_connectivities": adj.toarray()}
+        )
+
+        for key in ["cluster", None]:
+            res_sp = cc.gr.connected_components(ad_sparse, cluster_key=key, min_cells=3, copy=True)
+            res_dn = cc.gr.connected_components(ad_dense, cluster_key=key, min_cells=3, copy=True)
+            np.testing.assert_array_equal(pd.isna(res_sp), pd.isna(res_dn))
+            np.testing.assert_array_equal(np.asarray(res_sp)[~pd.isna(res_sp)], np.asarray(res_dn)[~pd.isna(res_dn)])

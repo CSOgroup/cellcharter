@@ -253,7 +253,12 @@ def connected_components(
         # Preserve exact unique() insertion order so component IDs "0", "1", ... match per-cluster iteration.
         codes, _ = pd.factorize(adata.obs[cluster_key], sort=False)
         codes = codes.astype(np.intp, copy=False)
-        adj_csr = adj if adj.format == "csr" else adj.tocsr()
+        if not sps.issparse(adj):
+            adj_csr = sps.csr_matrix(adj)
+        elif adj.format != "csr":
+            adj_csr = adj.tocsr()
+        else:
+            adj_csr = adj
         row_codes = np.repeat(codes, np.diff(adj_csr.indptr))
         col_codes = codes[adj_csr.indices]
         intra_mask = (row_codes == col_codes) & (row_codes >= 0)
