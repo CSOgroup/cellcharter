@@ -28,10 +28,17 @@ def _categorical_codes_and_categories(labels: pd.Series | pd.Categorical) -> tup
     return np.asarray(cat.codes, dtype=np.intp), cat.categories
 
 
+def _parent_seed_sequence() -> np.random.SeedSequence:
+    seed = int(np.random.randint(0, np.iinfo(np.int64).max, dtype=np.int64))
+    return np.random.SeedSequence(seed)
+
+
 def _extract_csr_edges(
-    adj: sp.spmatrix | sp.sparray,
+    adj: sp.spmatrix | sp.sparray | np.ndarray,
 ) -> tuple[sp.spmatrix | sp.sparray, np.ndarray, np.ndarray, np.ndarray, bool]:
-    if adj.format != "csr":
+    if not sp.issparse(adj):
+        adj = sp.csr_matrix(adj)
+    elif adj.format != "csr":
         adj = adj.tocsr()
     n_obs = adj.shape[0]
     indptr = adj.indptr
@@ -102,6 +109,7 @@ def _stats_from_counts(
 
 def _stats_from_counts_batch(
     counts: np.ndarray,
+    row_sums: np.ndarray | None,
     cell_counts: np.ndarray,
     n_obs: np.ndarray,
     total_deg: np.ndarray,
@@ -113,7 +121,8 @@ def _stats_from_counts_batch(
     if symmetric:
         observed = counts
     else:
-        row_sums = counts.sum(axis=2, keepdims=True)
+        if row_sums is None:
+            row_sums = counts.sum(axis=2, keepdims=True)
         with np.errstate(divide="ignore", invalid="ignore"):
             observed = np.where(row_sums > 0, counts / row_sums, np.nan)
 
@@ -172,7 +181,6 @@ def _run_nhood_perm_chunk(
     k1_stride = idx_dtype(n_clusters + 1)
 
     obs_sum = np.zeros((n_clusters, n_clusters), dtype=np.float64)
-    obs_valid = np.zeros((n_clusters, n_clusters), dtype=np.int64)
     pval_counts = np.zeros((n_clusters, n_clusters), dtype=np.int64)
 
     pos_mask = obs_values > 0
@@ -268,9 +276,7 @@ def _run_nhood_perm_chunk(
             with np.errstate(divide="ignore", invalid="ignore"):
                 perm_obs = np.where(row_sums > 0, m_batch / row_sums, np.nan)
 
-        finite_mask = ~np.isnan(perm_obs)
-        obs_valid += finite_mask.sum(axis=0)
-        obs_sum += np.where(finite_mask, perm_obs, 0.0).sum(axis=0)
+        obs_sum += perm_obs.sum(axis=0)
 
         if np.any(pos_mask):
             pval_counts[pos_mask] += (perm_obs[:, pos_mask] < obs_values[None, pos_mask]).sum(axis=0)
@@ -279,7 +285,7 @@ def _run_nhood_perm_chunk(
 
         done += b
 
-    return obs_sum, obs_valid, pval_counts
+    return obs_sum, pval_counts
 
 
 def _observed_n_clusters_links(adj, labels, symmetric=True):
@@ -349,8 +355,7 @@ def _nhood_enrichment(
         inter_mask = ((u_c != v_c) | (u_c < 0) | (v_c < 0)) if has_neg else (u_c != v_c)
         rows = rows[inter_mask]
         cols = cols[inter_mask]
-        if not unit_weights:
-            data = data[inter_mask]
+        data = data[inter_mask]
 
     u_codes = codes[rows]
     v_codes = codes[cols]
@@ -364,7 +369,7 @@ def _nhood_enrichment(
         )[:, None].astype(np.float64, copy=False)
     else:
         row_sums = counts.sum(axis=1, keepdims=True)
-    total_deg = float(data.sum())
+    total_deg = float(rows.size) if unit_weights else float(data.sum())
 
     if not pvalues:
         valid_codes = codes[codes >= 0] if has_neg else codes
@@ -381,8 +386,8 @@ def _nhood_enrichment(
         observed = pd.DataFrame(obs_arr, columns=cluster_categories, index=cluster_categories)
 
         if n_perms <= 0:
-            exp_arr = np.zeros_like(obs_arr)
-            pval_arr = np.ones_like(obs_arr)
+            exp_arr = np.full_like(obs_arr, np.nan)
+            pval_arr = np.full_like(obs_arr, np.nan)
         else:
             weights = None if unit_weights else data.astype(np.float64, copy=False)
             if is_adj_sym and rows.size > 0:
@@ -405,11 +410,11 @@ def _nhood_enrichment(
             n_workers = min(n_workers, n_perms)
             eff_batch = max(1, int(batch_size))
             per_worker_budget = max(1, _MAX_BATCH_EDGES // n_workers)
-            seed_seqs = np.random.SeedSequence().spawn(n_workers)
+            seed_seqs = _parent_seed_sequence().spawn(n_workers)
 
             if n_workers == 1:
                 with tqdm(total=n_perms, disable=True) as pbar:
-                    obs_sum, obs_valid, pval_counts = _run_nhood_perm_chunk(
+                    obs_sum, pval_counts = _run_nhood_perm_chunk(
                         n_perms,
                         codes,
                         rows_use,
@@ -433,7 +438,6 @@ def _nhood_enrichment(
                     min(chunk_size, n_perms - i * chunk_size) for i in range(n_workers) if i * chunk_size < n_perms
                 ]
                 obs_sum = np.zeros((n_clusters, n_clusters), dtype=np.float64)
-                obs_valid = np.zeros((n_clusters, n_clusters), dtype=np.int64)
                 pval_counts = np.zeros((n_clusters, n_clusters), dtype=np.int64)
                 with ThreadPoolExecutor(max_workers=len(chunks)) as executor:
                     futures = [
@@ -458,13 +462,11 @@ def _nhood_enrichment(
                         for i, chunk_n in enumerate(chunks)
                     ]
                     for future in futures:
-                        c_sum, c_valid, c_pval = future.result()
+                        c_sum, c_pval = future.result()
                         obs_sum += c_sum
-                        obs_valid += c_valid
                         pval_counts += c_pval
 
-            with np.errstate(divide="ignore", invalid="ignore"):
-                exp_arr = np.where(obs_valid > 0, obs_sum / obs_valid, np.nan)
+            exp_arr = obs_sum / float(n_perms)
             pval_arr = 1.0 - (pval_counts / float(n_perms))
 
         expected = pd.DataFrame(exp_arr, columns=cluster_categories, index=cluster_categories)
@@ -590,6 +592,11 @@ def _diff_nhood_enrichment(
     **nhood_kwargs,
 ):
     del n_jobs  # Vectorized NumPy batching replaces process-pool spawning.
+    allowed_kwargs = {"log_fold_change", "only_inter", "symmetric"}
+    unknown_kwargs = set(nhood_kwargs) - allowed_kwargs
+    if unknown_kwargs:
+        bad = ", ".join(sorted(unknown_kwargs))
+        raise TypeError(f"_diff_nhood_enrichment() got unexpected keyword argument(s): {bad}")
     log_fold_change = nhood_kwargs.get("log_fold_change", False)
     only_inter = nhood_kwargs.get("only_inter", True)
     symmetric = nhood_kwargs.get("symmetric", False)
@@ -609,19 +616,14 @@ def _diff_nhood_enrichment(
         inter_mask = ((u_c != v_c) | (u_c < 0) | (v_c < 0)) if has_neg else (u_c != v_c)
         rows = rows[inter_mask]
         cols = cols[inter_mask]
-        if not unit_weights:
-            data = data[inter_mask]
+        data = data[inter_mask]
 
     u_codes = codes[rows]
     v_codes = codes[cols]
-    valid_edges = (u_codes >= 0) & (v_codes >= 0) if has_neg else slice(None)
-    u_valid = u_codes[valid_edges]
-    v_valid = v_codes[valid_edges]
-    rows_valid = rows[valid_edges]
-    cols_valid = cols[valid_edges]
-    w_valid = None if unit_weights else data[valid_edges]
+    valid_both = (u_codes >= 0) & (v_codes >= 0) if has_neg else np.ones(rows.size, dtype=bool)
+    valid_src = (u_codes >= 0) if has_neg else np.ones(rows.size, dtype=bool)
 
-    # Per-condition cell counts and intra-condition link matrices in one O(N + E) pass.
+    # Per-condition cell counts, link matrices (both endpoints labeled), and normalization totals (retained edges).
     valid_cells = (codes >= 0) & (cond_codes >= 0) if (has_neg or (cond_codes < 0).any()) else (cond_codes >= 0)
     n_obs_cond = np.bincount(cond_codes[cond_codes >= 0], minlength=n_conds).astype(np.int64)
     cnt_cond = (
@@ -630,12 +632,17 @@ def _diff_nhood_enrichment(
         .astype(np.float64)
     )
 
-    cond_u = cond_codes[rows_valid]
-    cond_v = cond_codes[cols_valid]
+    cond_u = cond_codes[rows]
+    cond_v = cond_codes[cols]
     same_cond = (cond_u == cond_v) & (cond_u >= 0)
-    if np.any(same_cond):
-        flat_c = cond_u[same_cond] * (n_clusters * n_clusters) + u_valid[same_cond] * n_clusters + v_valid[same_cond]
-        w_c = None if w_valid is None else w_valid[same_cond]
+    same_cond_both = same_cond & valid_both
+    if np.any(same_cond_both):
+        flat_c = (
+            cond_u[same_cond_both] * (n_clusters * n_clusters)
+            + u_codes[same_cond_both] * n_clusters
+            + v_codes[same_cond_both]
+        )
+        w_c = None if unit_weights else data[same_cond_both]
         m_cond = (
             np.bincount(flat_c, weights=w_c, minlength=n_conds * n_clusters * n_clusters)
             .reshape(n_conds, n_clusters, n_clusters)
@@ -643,6 +650,30 @@ def _diff_nhood_enrichment(
         )
     else:
         m_cond = np.zeros((n_conds, n_clusters, n_clusters), dtype=np.float64)
+
+    if np.any(same_cond):
+        deg_cond = np.bincount(
+            cond_u[same_cond],
+            weights=None if unit_weights else data[same_cond],
+            minlength=n_conds,
+        ).astype(np.float64)
+    else:
+        deg_cond = np.zeros(n_conds, dtype=np.float64)
+
+    if has_neg:
+        same_cond_src = same_cond & valid_src
+        if np.any(same_cond_src):
+            flat_rc = cond_u[same_cond_src] * n_clusters + u_codes[same_cond_src]
+            w_rc = None if unit_weights else data[same_cond_src]
+            row_sums_cond = (
+                np.bincount(flat_rc, weights=w_rc, minlength=n_conds * n_clusters)
+                .reshape(n_conds, n_clusters, 1)
+                .astype(np.float64)
+            )
+        else:
+            row_sums_cond = np.zeros((n_conds, n_clusters, 1), dtype=np.float64)
+    else:
+        row_sums_cond = m_cond.sum(axis=2, keepdims=True)
 
     enrichments = {}
     diag = np.arange(n_clusters)
@@ -654,10 +685,10 @@ def _diff_nhood_enrichment(
             m_c = m_cond[c_idx]
             obs_c, exp_c = _stats_from_counts(
                 m_c,
-                m_c.sum(axis=1, keepdims=True),
+                row_sums_cond[c_idx],
                 cnt_cond[c_idx],
                 int(n_obs_cond[c_idx]),
-                float(m_c.sum()),
+                float(deg_cond[c_idx]),
                 only_inter,
                 symmetric,
             )
@@ -668,7 +699,7 @@ def _diff_nhood_enrichment(
         enrichments[condition] = pd.DataFrame(enr, columns=cluster_categories, index=cluster_categories)
 
     if pvalues:
-        # Factorize libraries; reserve slot L for any missing (NaN) library so complement totals stay exact.
+        # Factorize libraries; reserve slot L for any missing (NaN) library so permutation totals stay exact.
         lib_codes_raw, _ = pd.factorize(libraries, sort=False)
         n_libs_valid = int(lib_codes_raw.max()) + 1 if lib_codes_raw.size > 0 else 0
         has_nan_lib = bool((lib_codes_raw < 0).any())
@@ -685,39 +716,84 @@ def _diff_nhood_enrichment(
             .astype(np.float64)
         )
 
-        lib_u = lib_codes[rows_valid]
-        lib_v = lib_codes[cols_valid]
-        all_intra_lib = bool(np.all(lib_u == lib_v)) if rows_valid.size > 0 else True
+        lib_u = lib_codes[rows]
+        lib_v = lib_codes[cols]
+        all_intra_lib = bool(np.all(lib_u == lib_v)) if rows.size > 0 else True
         if all_intra_lib:
-            if rows_valid.size > 0:
-                flat_l = lib_u * (n_clusters * n_clusters) + u_valid * n_clusters + v_valid
+            if np.any(valid_both):
+                flat_l = (
+                    lib_u[valid_both] * (n_clusters * n_clusters)
+                    + u_codes[valid_both] * n_clusters
+                    + v_codes[valid_both]
+                )
+                w_l = None if unit_weights else data[valid_both]
                 m_lib = (
-                    np.bincount(flat_l, weights=w_valid, minlength=n_lib_slots * n_clusters * n_clusters)
+                    np.bincount(flat_l, weights=w_l, minlength=n_lib_slots * n_clusters * n_clusters)
                     .reshape(n_lib_slots, n_clusters, n_clusters)
                     .astype(np.float64)
                 )
             else:
                 m_lib = np.zeros((n_lib_slots, n_clusters, n_clusters), dtype=np.float64)
-            m_lib_pair = None
-            n_obs_total = float(n_obs_lib.sum())
-            cnt_total = cnt_lib.sum(axis=0)
-            m_total = m_lib.sum(axis=0)
+            deg_lib = (
+                np.bincount(lib_u, weights=None if unit_weights else data, minlength=n_lib_slots).astype(np.float64)
+                if rows.size > 0
+                else np.zeros(n_lib_slots, dtype=np.float64)
+            )
+            if has_neg and np.any(valid_src):
+                flat_rl = lib_u[valid_src] * n_clusters + u_codes[valid_src]
+                w_rl = None if unit_weights else data[valid_src]
+                row_sums_lib = (
+                    np.bincount(flat_rl, weights=w_rl, minlength=n_lib_slots * n_clusters)
+                    .reshape(n_lib_slots, n_clusters)
+                    .astype(np.float64)
+                )
+            else:
+                row_sums_lib = None
+            m_pairs = None
+            deg_pairs = None
+            row_sums_pairs = None
+            pair_u = None
+            pair_v = None
         else:
-            flat_lp = (
-                lib_u * (n_lib_slots * n_clusters * n_clusters)
-                + lib_v * (n_clusters * n_clusters)
-                + u_valid * n_clusters
-                + v_valid
+            # Store only active (lib_u, lib_v) pairs to avoid O(L^2 * K^2) dense memory on large library counts.
+            pair_key = lib_u * n_lib_slots + lib_v
+            uniq_keys, pair_inv = np.unique(pair_key, return_inverse=True)
+            n_pairs = uniq_keys.size
+            pair_u = uniq_keys // n_lib_slots
+            pair_v = uniq_keys % n_lib_slots
+            if np.any(valid_both):
+                flat_lp = (
+                    pair_inv[valid_both] * (n_clusters * n_clusters)
+                    + u_codes[valid_both] * n_clusters
+                    + v_codes[valid_both]
+                )
+                w_lp = None if unit_weights else data[valid_both]
+                m_pairs = (
+                    np.bincount(flat_lp, weights=w_lp, minlength=n_pairs * n_clusters * n_clusters)
+                    .reshape(n_pairs, n_clusters, n_clusters)
+                    .astype(np.float64)
+                )
+            else:
+                m_pairs = np.zeros((n_pairs, n_clusters, n_clusters), dtype=np.float64)
+            deg_pairs = np.bincount(pair_inv, weights=None if unit_weights else data, minlength=n_pairs).astype(
+                np.float64
             )
-            m_lib_pair = (
-                np.bincount(flat_lp, weights=w_valid, minlength=n_lib_slots * n_lib_slots * n_clusters * n_clusters)
-                .reshape(n_lib_slots, n_lib_slots, n_clusters, n_clusters)
-                .astype(np.float64)
-            )
+            if has_neg and np.any(valid_src):
+                flat_rp = pair_inv[valid_src] * n_clusters + u_codes[valid_src]
+                w_rp = None if unit_weights else data[valid_src]
+                row_sums_pairs = (
+                    np.bincount(flat_rp, weights=w_rp, minlength=n_pairs * n_clusters)
+                    .reshape(n_pairs, n_clusters)
+                    .astype(np.float64)
+                )
+            else:
+                row_sums_pairs = None
             m_lib = None
+            deg_lib = None
+            row_sums_lib = None
 
     result = {}
-    rng = np.random.default_rng() if pvalues else None
+    rng = np.random.default_rng(_parent_seed_sequence()) if pvalues else None
 
     for condition1, condition2 in combinations(condition_groups, 2):
         observed_diff_enrichment = enrichments[condition1] - enrichments[condition2]
@@ -729,58 +805,93 @@ def _diff_nhood_enrichment(
             pval_counts = np.zeros_like(obs_arr)
             c1_idx = cond_to_idx.get(condition1, -1)
             c2_idx = cond_to_idx.get(condition2, -1)
-            s1_libs = (
-                np.unique(lib_codes[(cond_codes == c1_idx) & (lib_codes < n_libs_valid)])
-                if c1_idx >= 0
-                else np.empty(0, dtype=np.intp)
-            )
-            s2_libs = (
-                np.unique(lib_codes[(cond_codes == c2_idx) & (lib_codes < n_libs_valid)])
-                if c2_idx >= 0
-                else np.empty(0, dtype=np.intp)
-            )
+            s1_libs = np.unique(lib_codes[cond_codes == c1_idx]) if c1_idx >= 0 else np.empty(0, dtype=np.intp)
+            s2_libs = np.unique(lib_codes[cond_codes == c2_idx]) if c2_idx >= 0 else np.empty(0, dtype=np.intp)
             n1 = s1_libs.size
-            all_libs = np.concatenate((s1_libs, s2_libs))
+            all_libs = np.unique(np.concatenate((s1_libs, s2_libs)))
 
             if n_perms > 0 and all_libs.size > 0:
-                p_all = np.empty((n_perms, all_libs.size), dtype=np.intp)
-                p_all[:] = all_libs
-                rng.permuted(p_all, axis=1, out=p_all)
-                p_s1 = p_all[:, :n1]
-
-                in_g1 = np.zeros((n_perms, n_lib_slots), dtype=bool)
-                if n1 > 0:
-                    in_g1[np.arange(n_perms)[:, None], p_s1] = True
-                in_g0 = ~in_g1
-
-                g1_f = in_g1.astype(np.float64)
-                n_1 = g1_f @ n_obs_lib
-                cnt_1 = g1_f @ cnt_lib
-                if all_intra_lib:
-                    n_0 = n_obs_total - n_1
-                    cnt_0 = cnt_total[None, :] - cnt_1
-                    m_1 = np.tensordot(g1_f, m_lib, axes=(1, 0))
-                    m_0 = m_total[None, :, :] - m_1
-                else:
-                    g0_f = in_g0.astype(np.float64)
-                    n_0 = g0_f @ n_obs_lib
-                    cnt_0 = g0_f @ cnt_lib
-                    m_1 = np.einsum("pl,pm,lmab->pab", g1_f, g1_f, m_lib_pair)
-                    m_0 = np.einsum("pl,pm,lmab->pab", g0_f, g0_f, m_lib_pair)
-
-                deg_1 = m_1.sum(axis=(1, 2))
-                deg_0 = m_0.sum(axis=(1, 2))
-                enr_0 = _stats_from_counts_batch(m_0, cnt_0, n_0, deg_0, log_fold_change, only_inter, symmetric)
-                enr_1 = _stats_from_counts_batch(m_1, cnt_1, n_1, deg_1, log_fold_change, only_inter, symmetric)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    diff_perms = enr_0 - enr_1
-
+                kk = max(1, n_clusters * n_clusters)
+                perm_batch = max(1, min(n_perms, max(1, 2_000_000 // kk)))
+                perm_buf = np.empty((perm_batch, all_libs.size), dtype=np.intp)
+                in_g1_buf = np.empty((perm_batch, n_lib_slots), dtype=bool)
+                in_g0_buf = np.empty((perm_batch, n_lib_slots), dtype=bool)
                 pos = obs_arr > 0
                 neg = obs_arr < 0
-                if np.any(pos):
-                    pval_counts[pos] = (diff_perms[:, pos] < obs_arr[None, pos]).sum(axis=0)
-                if np.any(neg):
-                    pval_counts[neg] = (diff_perms[:, neg] > obs_arr[None, neg]).sum(axis=0)
+
+                done = 0
+                while done < n_perms:
+                    b = min(perm_batch, n_perms - done)
+                    p_all = perm_buf[:b]
+                    p_all[:] = all_libs
+                    rng.permuted(p_all, axis=1, out=p_all)
+                    p_s1 = p_all[:, :n1]
+                    p_s2 = p_all[:, n1:]
+
+                    in_g1 = in_g1_buf[:b]
+                    in_g0 = in_g0_buf[:b]
+                    in_g1.fill(False)
+                    in_g0.fill(False)
+                    b_idx = np.arange(b)[:, None]
+                    if p_s1.size > 0:
+                        in_g1[b_idx, p_s1] = True
+                    if p_s2.size > 0:
+                        in_g0[b_idx, p_s2] = True
+
+                    g1_f = in_g1.astype(np.float64)
+                    g0_f = in_g0.astype(np.float64)
+                    n_1 = g1_f @ n_obs_lib
+                    n_0 = g0_f @ n_obs_lib
+                    cnt_1 = g1_f @ cnt_lib
+                    cnt_0 = g0_f @ cnt_lib
+                    if all_intra_lib:
+                        m_1 = np.tensordot(g1_f, m_lib, axes=(1, 0))
+                        m_0 = np.tensordot(g0_f, m_lib, axes=(1, 0))
+                        deg_1 = g1_f @ deg_lib
+                        deg_0 = g0_f @ deg_lib
+                        row_1 = (
+                            np.tensordot(g1_f, row_sums_lib, axes=(1, 0))[:, :, None]
+                            if row_sums_lib is not None
+                            else None
+                        )
+                        row_0 = (
+                            np.tensordot(g0_f, row_sums_lib, axes=(1, 0))[:, :, None]
+                            if row_sums_lib is not None
+                            else None
+                        )
+                    else:
+                        active_g1 = (in_g1[:, pair_u] & in_g1[:, pair_v]).astype(np.float64)
+                        active_g0 = (in_g0[:, pair_u] & in_g0[:, pair_v]).astype(np.float64)
+                        m_1 = np.tensordot(active_g1, m_pairs, axes=(1, 0))
+                        m_0 = np.tensordot(active_g0, m_pairs, axes=(1, 0))
+                        deg_1 = active_g1 @ deg_pairs
+                        deg_0 = active_g0 @ deg_pairs
+                        row_1 = (
+                            np.tensordot(active_g1, row_sums_pairs, axes=(1, 0))[:, :, None]
+                            if row_sums_pairs is not None
+                            else None
+                        )
+                        row_0 = (
+                            np.tensordot(active_g0, row_sums_pairs, axes=(1, 0))[:, :, None]
+                            if row_sums_pairs is not None
+                            else None
+                        )
+
+                    enr_0 = _stats_from_counts_batch(
+                        m_0, row_0, cnt_0, n_0, deg_0, log_fold_change, only_inter, symmetric
+                    )
+                    enr_1 = _stats_from_counts_batch(
+                        m_1, row_1, cnt_1, n_1, deg_1, log_fold_change, only_inter, symmetric
+                    )
+                    with np.errstate(divide="ignore", invalid="ignore"):
+                        diff_perms = enr_0 - enr_1
+
+                    if np.any(pos):
+                        pval_counts[pos] += (diff_perms[:, pos] < obs_arr[None, pos]).sum(axis=0)
+                    if np.any(neg):
+                        pval_counts[neg] += (diff_perms[:, neg] > obs_arr[None, neg]).sum(axis=0)
+
+                    done += b
 
             result[result_key]["pvalue_counts"] = pval_counts
 

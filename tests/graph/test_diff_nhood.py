@@ -179,3 +179,84 @@ class TestDiffNhoodEnrichment:
             pv = pair["pvalue"].to_numpy()
             assert np.all(np.isfinite(pv))
             assert np.all((pv >= 0.0) & (pv <= 1.0))
+
+    def test_unknown_kwarg_nan_totals_seed_and_many_libs_sparse_pairs(self):
+        # Directed A -> NaN edge affects condition 1 row_sums and diff_enrichment at (A, B).
+        adj = sps.csr_matrix(
+            ([1.0, 1.0, 1.0], ([0, 0, 3], [1, 2, 4])),
+            shape=(6, 6),
+        )
+        ad_nan = AnnData(
+            X=np.zeros((6, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(["A", "B", None, "A", "B", None], categories=["A", "B"]),
+                    "condition": pd.Categorical(["c1", "c1", "c1", "c2", "c2", "c2"], categories=["c1", "c2"]),
+                    "library_id": pd.Categorical([None, None, None, "lib2", "lib2", "lib2"], categories=["lib2"]),
+                }
+            ),
+            obsp={"spatial_connectivities": adj},
+        )
+        with pytest.raises(TypeError, match="unexpected keyword argument"):
+            cc.gr.diff_nhood_enrichment(
+                ad_nan, cluster_key="cluster", condition_key="condition", only_intr=False, copy=True
+            )
+
+        res_nan = cc.gr.diff_nhood_enrichment(
+            ad_nan,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            pvalues=True,
+            n_perms=20,
+            only_inter=True,
+            symmetric=False,
+            copy=True,
+        )
+        np.testing.assert_allclose(res_nan["c1_c2"]["enrichment"].loc["A", "B"], -0.5, rtol=1e-12, atol=1e-12)
+        assert np.all(np.isfinite(res_nan["c1_c2"]["pvalue"].to_numpy()))
+
+        # Sparse cross-library pairs with L=200 libraries and seed determinism.
+        rng = np.random.default_rng(42)
+        n_libs = 200
+        n_obs = n_libs * 2
+        libs = np.repeat([f"L{i:03d}" for i in range(n_libs)], 2)
+        conds = ["c1"] * n_libs + ["c2"] * n_libs
+        u = np.concatenate([np.arange(0, n_obs, 2), [0]])
+        v = np.concatenate([np.arange(1, n_obs, 2), [n_obs - 1]])  # 1 cross-library edge
+        adj_many = sps.csr_matrix((np.ones(u.size, dtype=np.float32), (u, v)), shape=(n_obs, n_obs))
+        ad_many = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(rng.integers(0, 10, size=n_obs).astype(str)),
+                    "condition": pd.Categorical(conds, categories=["c1", "c2"]),
+                    "library_id": pd.Categorical(libs),
+                }
+            ),
+            obsp={"spatial_connectivities": adj_many},
+        )
+        np.random.seed(99)
+        r1 = cc.gr.diff_nhood_enrichment(
+            ad_many,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            pvalues=True,
+            n_perms=20,
+            copy=True,
+        )
+        np.random.seed(99)
+        r2 = cc.gr.diff_nhood_enrichment(
+            ad_many,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            pvalues=True,
+            n_perms=20,
+            copy=True,
+        )
+        np.testing.assert_allclose(
+            r1["c1_c2"]["enrichment"].to_numpy(), r2["c1_c2"]["enrichment"].to_numpy(), equal_nan=True
+        )
+        np.testing.assert_allclose(r1["c1_c2"]["pvalue"].to_numpy(), r2["c1_c2"]["pvalue"].to_numpy(), equal_nan=True)

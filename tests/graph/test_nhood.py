@@ -242,3 +242,86 @@ class TestNhoodEnrichment:
         pv = res_perm["pvalue"].to_numpy()
         assert np.all(np.isfinite(pv))
         assert np.all((pv >= 0.0) & (pv <= 1.0))
+
+    def test_unit_weight_only_inter_symmetric_and_dense_obsp(self):
+        # Labels [A, A, B] with 1 intra edge (0->1) and 1 inter edge (1->2): only 1 retained edge -> exp[A, B] = 2/9.
+        adj_sparse = scipy.sparse.csr_matrix(
+            ([1.0, 1.0], ([0, 1], [1, 2])),
+            shape=(3, 3),
+        )
+        ad_unit = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["A", "A", "B"], categories=["A", "B"])}),
+            obsp={"spatial_connectivities": adj_sparse},
+        )
+        res_sym = cc.gr.nhood_enrichment(
+            ad_unit,
+            cluster_key="cluster",
+            only_inter=True,
+            symmetric=True,
+            pvalues=False,
+            observed_expected=True,
+            copy=True,
+        )
+        np.testing.assert_allclose(res_sym["expected"].loc["A", "B"], 2.0 / 9.0, rtol=1e-12)
+
+        # Dense ndarray in obsp with only_inter=False should work cleanly.
+        ad_dense = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["A", "A", "B"], categories=["A", "B"])}),
+            obsp={"spatial_connectivities": adj_sparse.toarray()},
+        )
+        res_dense = cc.gr.nhood_enrichment(
+            ad_dense,
+            cluster_key="cluster",
+            only_inter=False,
+            symmetric=False,
+            pvalues=False,
+            observed_expected=True,
+            copy=True,
+        )
+        np.testing.assert_allclose(res_dense["observed"].loc["A", "B"], 0.5, rtol=1e-12)
+
+    def test_seed_zero_perms_and_nan_row_propagation(self):
+        adj_dir = scipy.sparse.csr_matrix(([1.0], ([0], [1])), shape=(2, 2))
+        ad_two = AnnData(
+            X=np.zeros((2, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["A", "B"], categories=["A", "B"])}),
+            obsp={"spatial_connectivities": adj_dir},
+        )
+        res_zero = cc.gr.nhood_enrichment(
+            ad_two, cluster_key="cluster", only_inter=False, pvalues=True, n_perms=0, observed_expected=True, copy=True
+        )
+        assert np.all(np.isnan(res_zero["expected"].to_numpy()))
+        assert np.all(np.isnan(res_zero["pvalue"].to_numpy()))
+
+        res_nan = cc.gr.nhood_enrichment(
+            ad_two,
+            cluster_key="cluster",
+            only_inter=False,
+            pvalues=True,
+            n_perms=100,
+            observed_expected=True,
+            copy=True,
+        )
+        assert np.all(np.isnan(res_nan["expected"].to_numpy()))
+
+        # Reproducibility with np.random.seed for both serial and multi-worker paths.
+        rng = np.random.default_rng(31)
+        n_obs = 40
+        adj = scipy.sparse.csr_matrix(
+            (np.ones(120, dtype=np.float32), (rng.integers(0, n_obs, 120), rng.integers(0, n_obs, 120))),
+            shape=(n_obs, n_obs),
+        )
+        adj.sum_duplicates()
+        ad_seed = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(rng.integers(0, 3, size=n_obs).astype(str))}),
+            obsp={"spatial_connectivities": adj},
+        )
+        np.random.seed(77)
+        r1 = cc.gr.nhood_enrichment(ad_seed, cluster_key="cluster", pvalues=True, n_perms=60, n_jobs=2, copy=True)
+        np.random.seed(77)
+        r2 = cc.gr.nhood_enrichment(ad_seed, cluster_key="cluster", pvalues=True, n_perms=60, n_jobs=2, copy=True)
+        np.testing.assert_allclose(r1["enrichment"].to_numpy(), r2["enrichment"].to_numpy(), equal_nan=True)
+        np.testing.assert_allclose(r1["pvalue"].to_numpy(), r2["pvalue"].to_numpy(), equal_nan=True)

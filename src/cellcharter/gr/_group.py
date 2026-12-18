@@ -184,19 +184,21 @@ def enrichment(
         exp_arr = np.broadcast_to(p_group[:, None], (n_groups, n_labels)).copy()
         expected = pd.DataFrame(exp_arr, index=row_index, columns=col_index)
     else:
+        if n_perms <= 0:
+            raise ValueError("n_perms must be >= 1 when pvalues=True.")
         # Upstream permutation shuffles all N rows of group_key across all non-missing label_key rows
         # and normalizes each label column by its non-missing group count in that permutation.
         label_totals = (
             np.bincount(l_codes[l_codes >= 0], minlength=n_labels) if n_labels > 0 else np.zeros(0, dtype=np.int64)
         )
-        rng = np.random.default_rng()
+        rng = np.random.default_rng(int(np.random.randint(0, np.iinfo(np.int64).max, dtype=np.int64)))
         perm_counts = _sample_contingency_permutations(group_totals, label_totals, n_obs, n_perms, rng)
         perm_col_sums = perm_counts.sum(axis=1, keepdims=True)
         with np.errstate(divide="ignore", invalid="ignore"):
-            perm_props = np.where(perm_col_sums > 0, perm_counts / perm_col_sums, 0.0)
+            perm_props = np.where(perm_col_sums > 0, perm_counts / perm_col_sums, np.nan)
 
         empirical_pvalues = _empirical_pvalues(observed, perm_props)
-        exp_arr = perm_props.mean(axis=0) if n_perms > 0 else np.zeros((n_groups, n_labels), dtype=np.float64)
+        exp_arr = perm_props.mean(axis=0)
         expected = pd.DataFrame(exp_arr, index=row_index, columns=col_index)
 
     enrichment_df = _enrichment(observed, expected, log=log)

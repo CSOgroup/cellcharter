@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 import squidpy as sq
 from anndata import AnnData
 
@@ -124,9 +125,7 @@ class TestEnrichment:
         perm_stack = np.empty((2000, 3, 3), dtype=np.float64)
         for idx in range(2000):
             obs_df["grp"] = obs_df["grp"].iloc[ref_rng.permutation(n)].to_numpy()
-            perm_stack[idx] = (
-                cc.gr._group._proportion(obs_df, id_key="lbl", val_key="grp").reindex().T.fillna(0.0).to_numpy()
-            )
+            perm_stack[idx] = cc.gr._group._proportion(obs_df, id_key="lbl", val_key="grp").reindex().T.to_numpy()
         np.testing.assert_allclose(res_fast["expected"].to_numpy(), perm_stack.mean(axis=0), atol=0.015)
         assert float(res_fast["pvalue"].to_numpy().mean()) > 0.15
 
@@ -146,3 +145,25 @@ class TestEnrichment:
         diag = np.eye(3, dtype=bool)
         assert np.all(res_strong["pvalue"].to_numpy()[diag] <= 0.01)
         assert np.all(res_strong["enrichment"].to_numpy()[diag] > 1.0)
+
+    def test_perm_seed_nan_and_invalid_n_perms(self):
+        ad_obj = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "grp": pd.Categorical(["A", "B", None], categories=["A", "B"]),
+                    "lbl": pd.Categorical(["rare", "common", "common"], categories=["rare", "common"]),
+                }
+            ),
+        )
+        with pytest.raises(ValueError, match="n_perms"):
+            cc.gr.enrichment(ad_obj, "grp", "lbl", pvalues=True, n_perms=0, copy=True)
+
+        np.random.seed(123)
+        res1 = cc.gr.enrichment(ad_obj, "grp", "lbl", pvalues=True, n_perms=200, observed_expected=True, copy=True)
+        np.random.seed(123)
+        res2 = cc.gr.enrichment(ad_obj, "grp", "lbl", pvalues=True, n_perms=200, observed_expected=True, copy=True)
+
+        np.testing.assert_allclose(res1["expected"].to_numpy(), res2["expected"].to_numpy(), equal_nan=True)
+        np.testing.assert_allclose(res1["pvalue"].to_numpy(), res2["pvalue"].to_numpy(), equal_nan=True)
+        assert np.all(np.isnan(res1["expected"]["rare"].to_numpy()))
