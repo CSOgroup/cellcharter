@@ -346,3 +346,34 @@ class TestNhoodEnrichment:
         expected_ab = float(2**63) / 4.0
         np.testing.assert_allclose(res["expected"].loc["A", "B"], expected_ab, rtol=1e-12)
         assert np.all(np.isfinite(res["enrichment"].to_numpy()))
+
+    def test_perm_budget_bounds_large_clusters_and_empty_inter_edges(self):
+        n_obs = 20
+        n_clusters = 200
+        cats = [f"c{i}" for i in range(n_clusters)]
+        # Intra-cluster edges only: only_inter=True drops every retained edge.
+        labels = ["c0"] * n_obs
+        adj = scipy.sparse.csr_matrix(
+            (np.ones(2, dtype=np.float32), ([0, 1], [1, 0])),
+            shape=(n_obs, n_obs),
+        )
+        ad_sparse = AnnData(
+            X=np.zeros((n_obs, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(labels, categories=cats)}),
+            obsp={"spatial_connectivities": adj},
+        )
+        res = cc.gr.nhood_enrichment(
+            ad_sparse,
+            cluster_key="cluster",
+            only_inter=True,
+            pvalues=True,
+            n_perms=10,
+            batch_size=1000,
+            n_jobs=1,
+            observed_expected=True,
+            copy=True,
+        )
+        assert res["enrichment"].shape == (n_clusters, n_clusters)
+        assert res["pvalue"].shape == (n_clusters, n_clusters)
+        assert np.all(np.isnan(res["enrichment"].to_numpy()))
+        assert np.all(np.isfinite(res["pvalue"].to_numpy()))

@@ -174,7 +174,8 @@ def _run_nhood_perm_chunk(
     n_edges = rows.shape[0]
     kk = n_clusters * n_clusters
 
-    batch_len = max(1, min(n_chunk, batch_size, edge_budget // max(1, n_edges)))
+    per_perm = max(1, n_edges + n_obs + kk)
+    batch_len = max(1, min(n_chunk, batch_size, edge_budget // per_perm))
     idx_dtype = np.int32 if (n_clusters < 2_000_000_000 and batch_len * kk + 1 < 2_000_000_000) else np.intp
     codes_use = np.asarray(codes, dtype=idx_dtype)
     perm_buf = np.empty((batch_len, n_obs), dtype=idx_dtype)
@@ -970,7 +971,7 @@ def diff_nhood_enrichment(
     n_perms
         Number of permutations to use to compute the expected neighborhood enrichment if `pvalues` is `True`.
     n_jobs
-        Number of jobs to run in parallel if `pvalues` is `True`. `-1` means using all processors.
+        Kept for backwards compatibility; permutations run via vectorized NumPy batching in the caller process.
 
     %(copy)s
     nhood_kwargs
