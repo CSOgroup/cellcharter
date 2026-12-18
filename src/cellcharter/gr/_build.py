@@ -256,7 +256,7 @@ def connected_components(
         adj_csr = adj if adj.format == "csr" else adj.tocsr()
         row_codes = np.repeat(codes, np.diff(adj_csr.indptr))
         col_codes = codes[adj_csr.indices]
-        intra_mask = (row_codes == col_codes) & (row_codes >= 0) & (adj_csr.data != 0)
+        intra_mask = (row_codes == col_codes) & (row_codes >= 0)
 
         cumsum = np.empty(intra_mask.size + 1, dtype=adj_csr.indptr.dtype)
         cumsum[0] = 0

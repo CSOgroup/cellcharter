@@ -175,6 +175,52 @@ class TestAggregateNeighbors:
         written = ad_obj.obsm["X_cc_test"].toarray() if sparse_x else ad_obj.obsm["X_cc_test"]
         np.testing.assert_allclose(written, res_dense, rtol=1e-6, atol=1e-6)
 
+    def test_dataframe_obsm_and_duplicate_csr_edges(self):
+        # Non-contiguous interleaved DataFrame in obsm[use_rep].
+        adj_ms = sps.csr_matrix(
+            (
+                np.ones(4, dtype=np.float32),
+                (np.array([0, 2, 1, 3]), np.array([2, 0, 3, 1])),
+            ),
+            shape=(4, 4),
+        )
+        df_rep = pd.DataFrame(
+            {"f0": [1.0, 10.0, 3.0, 30.0], "f1": [2.0, 20.0, 4.0, 40.0]},
+            index=[f"c{i}" for i in range(4)],
+        )
+        ad_df = AnnData(
+            X=np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame({"sample": pd.Categorical(["s0", "s1", "s0", "s1"])}, index=df_rep.index),
+            obsm={"df_rep": df_rep},
+            obsp={"spatial_connectivities": adj_ms},
+        )
+        res_df = aggregate_neighbors(
+            ad_df, n_layers=1, aggregations="mean", use_rep="df_rep", sample_key="sample", copy=True
+        )
+        expected_df = np.array(
+            [
+                [1.0, 2.0, 3.0, 4.0],
+                [10.0, 20.0, 30.0, 40.0],
+                [3.0, 4.0, 1.0, 2.0],
+                [30.0, 40.0, 10.0, 20.0],
+            ],
+            dtype=np.float32,
+        )
+        np.testing.assert_allclose(res_df, expected_df, rtol=1e-6, atol=1e-6)
+
+        # Duplicate CSR edges (0->1 twice, 0->2 once): boolean semantics weights neighbors 1 and 2 equally -> mean 4.5.
+        adj_dup = sps.csr_matrix(
+            (np.array([1.0, 1.0, 1.0], dtype=np.float32), np.array([1, 1, 2]), np.array([0, 3, 3, 3])),
+            shape=(3, 3),
+        )
+        assert not adj_dup.has_canonical_format
+        ad_dup = AnnData(
+            X=np.array([[0.0], [0.0], [9.0]], dtype=np.float32),
+            obsp={"spatial_connectivities": adj_dup},
+        )
+        res_dup = aggregate_neighbors(ad_dup, n_layers=1, aggregations="mean", use_rep=None, copy=True)
+        np.testing.assert_allclose(res_dup[0], [0.0, 4.5], rtol=1e-6, atol=1e-6)
+
 
 def _setdiag_lil(array, value):
     """Reference: the LIL implementation of `_setdiag` up to cellcharter 0.3.9."""

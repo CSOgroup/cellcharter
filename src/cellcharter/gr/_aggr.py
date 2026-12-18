@@ -92,6 +92,7 @@ def _zero_diag_bool_csr(adj):
     if adj.format != "csr":
         return _setdiag(adj.astype(bool), 0)
     adj_b = adj.astype(bool, copy=True)
+    adj_b.sum_duplicates()
     adj_b.eliminate_zeros()
     if adj_b.nnz == 0:
         return adj_b
@@ -288,6 +289,7 @@ def aggregate_neighbors(
     )
 
     if not is_sparse_X:
+        X = np.asarray(X)
         X_aggregated = np.zeros((adata.n_obs, out_cols), dtype=np.float32)
         for idxs in tqdm(sample_idx_groups, disable=(len(sample_idx_groups) == 1)):
             if idxs.size == adata.n_obs and np.array_equal(idxs, np.arange(adata.n_obs)):

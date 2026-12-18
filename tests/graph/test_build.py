@@ -351,3 +351,19 @@ class TestConnectedComponents:
         ref_none[ref_none == "-1"] = np.nan
         ref_none = ref_none.cat.remove_unused_categories()
         assert_cat_equal(comp_none, ref_none.values)
+
+    def test_connected_components_preserves_stored_zero_weight_edges(self):
+        # SciPy csgraph treats explicitly stored zeros as edges; cluster_key != None should match cluster_key=None.
+        adj = sps.csr_matrix(
+            (np.array([0.0, 0.0], dtype=np.float32), np.array([1, 0]), np.array([0, 1, 2, 2])),
+            shape=(3, 3),
+        )
+        ad_obj = AnnData(
+            X=np.zeros((3, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["a", "a", "b"])}),
+            obsp={"spatial_connectivities": adj},
+        )
+        comp_cl = cc.gr.connected_components(ad_obj, cluster_key="cluster", min_cells=2, copy=True)
+        comp_all = cc.gr.connected_components(ad_obj, cluster_key=None, min_cells=2, copy=True)
+        assert comp_cl[0] == "0" and comp_cl[1] == "0" and pd.isna(comp_cl[2])
+        assert comp_all[0] == "0" and comp_all[1] == "0" and pd.isna(comp_all[2])
