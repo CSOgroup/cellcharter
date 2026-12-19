@@ -355,3 +355,33 @@ class TestDiffNhoodEnrichment:
         np.testing.assert_allclose(
             res_many["c1_c2"]["enrichment"].to_numpy(), res_bs["c1_c2"]["enrichment"].to_numpy(), equal_nan=True
         )
+
+    def test_diff_perm_preserves_floating_point_ties(self):
+        rows = [0, 1, 0, 3, 2, 1, 2, 3, 4, 5]
+        cols = [1, 0, 3, 0, 1, 2, 3, 2, 5, 4]
+        weights = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.3, 0.3, 0.1, 0.1], dtype=np.float64)
+        adj = sps.csr_matrix((weights, (rows, cols)), shape=(6, 6))
+        ad_tie = AnnData(
+            X=np.zeros((6, 1), dtype=np.float32),
+            obs=pd.DataFrame(
+                {
+                    "cluster": pd.Categorical(["A", "B", "A", "B", "A", "B"], categories=["A", "B"]),
+                    "condition": pd.Categorical(["c1", "c1", "c1", "c1", "c2", "c2"], categories=["c1", "c2"]),
+                    "library_id": pd.Categorical(["lib1", "lib1", "lib1", "lib1", "lib2", "lib2"]),
+                }
+            ),
+            obsp={"spatial_connectivities": adj},
+        )
+        np.random.seed(0)
+        res = cc.gr.diff_nhood_enrichment(
+            ad_tie,
+            cluster_key="cluster",
+            condition_key="condition",
+            library_key="library_id",
+            only_inter=True,
+            symmetric=True,
+            pvalues=True,
+            n_perms=400,
+            copy=True,
+        )
+        assert 0.35 < res["c1_c2"]["pvalue"].loc["A", "B"] < 0.65

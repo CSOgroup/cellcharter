@@ -377,3 +377,26 @@ class TestNhoodEnrichment:
         assert res["pvalue"].shape == (n_clusters, n_clusters)
         assert np.all(np.isnan(res["enrichment"].to_numpy()))
         assert np.all(np.isfinite(res["pvalue"].to_numpy()))
+
+    def test_perm_preserves_floating_point_ties(self):
+        rows = [0, 1, 0, 3, 2, 1, 2, 3]
+        cols = [1, 0, 3, 0, 1, 2, 3, 2]
+        weights = np.array([0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.3, 0.3], dtype=np.float64)
+        adj = scipy.sparse.csr_matrix((weights, (rows, cols)), shape=(4, 4))
+        ad_tie = AnnData(
+            X=np.zeros((4, 1), dtype=np.float32),
+            obs=pd.DataFrame({"cluster": pd.Categorical(["A", "B", "A", "B"], categories=["A", "B"])}),
+            obsp={"spatial_connectivities": adj},
+        )
+        np.random.seed(0)
+        res = cc.gr.nhood_enrichment(
+            ad_tie,
+            cluster_key="cluster",
+            only_inter=True,
+            symmetric=True,
+            pvalues=True,
+            n_perms=600,
+            n_jobs=1,
+            copy=True,
+        )
+        assert 0.2 < res["pvalue"].loc["A", "B"] < 0.5

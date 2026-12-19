@@ -18,6 +18,7 @@ from cellcharter.gr._utils import _assert_connectivity_key
 
 _MAX_BATCH_EDGES = 4_000_000
 _DIFF_PERM_BUDGET = 2_000_000
+_TIE_RTOL = 1e-12
 
 
 def _categorical_codes_and_categories(labels: pd.Series | pd.Categorical) -> tuple[np.ndarray, pd.Index]:
@@ -187,6 +188,8 @@ def _run_nhood_perm_chunk(
 
     pos_mask = obs_values > 0
     neg_mask = obs_values < 0
+    pos_thresh = obs_values[pos_mask] * (1.0 - _TIE_RTOL)
+    neg_thresh = obs_values[neg_mask] * (1.0 - _TIE_RTOL)
     has_self = self_nodes is not None and self_nodes.size > 0
     w_dtype = np.float64 if weights is not None else np.int64
 
@@ -281,9 +284,9 @@ def _run_nhood_perm_chunk(
         obs_sum += perm_obs.sum(axis=0)
 
         if np.any(pos_mask):
-            pval_counts[pos_mask] += (perm_obs[:, pos_mask] < obs_values[None, pos_mask]).sum(axis=0)
+            pval_counts[pos_mask] += (perm_obs[:, pos_mask] < pos_thresh[None, :]).sum(axis=0)
         if np.any(neg_mask):
-            pval_counts[neg_mask] += (perm_obs[:, neg_mask] > obs_values[None, neg_mask]).sum(axis=0)
+            pval_counts[neg_mask] += (perm_obs[:, neg_mask] > neg_thresh[None, :]).sum(axis=0)
 
         done += b
 
@@ -835,6 +838,17 @@ def _diff_nhood_enrichment(
                 in_g0_buf = np.empty((perm_batch, n_lib_slots), dtype=bool)
                 pos = obs_arr > 0
                 neg = obs_arr < 0
+                e1_arr = enrichments[condition1].to_numpy(dtype=np.float64)
+                e2_arr = enrichments[condition2].to_numpy(dtype=np.float64)
+                finite_obs = np.isfinite(obs_arr)
+                scale = np.where(
+                    finite_obs,
+                    np.maximum(np.abs(obs_arr), np.maximum(np.abs(e1_arr), np.abs(e2_arr))),
+                    0.0,
+                )
+                tie_tol = _TIE_RTOL * scale
+                pos_thresh = np.where(finite_obs[pos], obs_arr[pos] - tie_tol[pos], obs_arr[pos])
+                neg_thresh = np.where(finite_obs[neg], obs_arr[neg] + tie_tol[neg], obs_arr[neg])
 
                 done = 0
                 while done < n_perms:
@@ -926,9 +940,9 @@ def _diff_nhood_enrichment(
                         diff_perms = enr_0 - enr_1
 
                     if np.any(pos):
-                        pval_counts[pos] += (diff_perms[:, pos] < obs_arr[None, pos]).sum(axis=0)
+                        pval_counts[pos] += (diff_perms[:, pos] < pos_thresh[None, :]).sum(axis=0)
                     if np.any(neg):
-                        pval_counts[neg] += (diff_perms[:, neg] > obs_arr[None, neg]).sum(axis=0)
+                        pval_counts[neg] += (diff_perms[:, neg] > neg_thresh[None, :]).sum(axis=0)
 
                     done += b
 
