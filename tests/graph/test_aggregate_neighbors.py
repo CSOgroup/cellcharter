@@ -222,6 +222,13 @@ class TestAggregateNeighbors:
         np.testing.assert_allclose(res_dup[0], [0.0, 4.5], rtol=1e-6, atol=1e-6)
 
 
+def test_dense_variance_of_large_constant_feature_does_not_overflow():
+    line = sps.diags([np.ones(2), np.ones(2)], [-1, 1], format="csr")
+    adata = AnnData(np.full((3, 1), 1e154), obsp={"spatial_connectivities": line})
+    out = aggregate_neighbors(adata, n_layers=[1], aggregations="var", copy=True)
+    np.testing.assert_array_equal(out, np.zeros((3, 1)))
+
+
 def _setdiag_lil(array, value):
     """Reference: the LIL implementation of `_setdiag` up to cellcharter 0.3.9."""
     if isinstance(array, sps.csr_matrix):

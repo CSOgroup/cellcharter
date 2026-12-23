@@ -188,25 +188,19 @@ def _aggregate_neighbors(
                         adj_visited = adj_visited + adj_hop
 
                 deg = np.diff(adj_hop.indptr)
-                deg_inv = np.zeros(n_obs, dtype=np.float64)
-                nz = deg > 0
-                deg_inv[nz] = 1.0 / deg[nz]
-
-                adj_f = sps.csr_matrix(
-                    (np.ones(adj_hop.nnz, dtype=np.float64), adj_hop.indices, adj_hop.indptr),
-                    shape=adj_hop.shape,
-                )
-                hop_sum = adj_f @ X_both
-                hop_sum *= deg_inv[:, None]
+                # Weight each neighbor before summing: the unweighted sum of squares can overflow.
+                weights = np.repeat(1.0 / np.maximum(deg, 1), deg)
+                adj_f = sps.csr_matrix((weights, adj_hop.indices, adj_hop.indptr), shape=adj_hop.shape)
+                hop_mean = adj_f @ X_both
                 if has_var:
-                    mean = hop_sum[:, :n_features]
-                    var = hop_sum[:, n_features:] - mean * mean
+                    mean = hop_mean[:, :n_features]
+                    var = hop_mean[:, n_features:] - mean * mean
                     for agg in aggregations:
                         res[:, col : col + n_features] = mean if agg == "mean" else var
                         col += n_features
                 else:
                     for _ in aggregations:
-                        res[:, col : col + n_features] = hop_sum
+                        res[:, col : col + n_features] = hop_mean
                         col += n_features
 
     return res
