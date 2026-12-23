@@ -183,6 +183,15 @@ class TestGaussianMixture:
         np.testing.assert_array_equal(fp_labels, expected_labels)
         assert np.isclose(gmm_fp.nll_, gmm_ref.nll_, atol=1e-6)
 
+    def test_cholesky_retry_from_zero_regularization_ends(self):
+        gmm = cc.tl.GaussianMixture(n_clusters=2, covariance_regularization=0.0)
+
+        def singular():
+            raise torch._C._LinAlgError("singular matrix")
+
+        with pytest.raises(ValueError, match="covariance regularization = 1"):
+            gmm._fit_with_retry(singular)
+
     def test_fit_predict_cholesky_retry(self, monkeypatch):
         X = self._data()
         gmm = cc.tl.GaussianMixture(

@@ -189,7 +189,8 @@ class GaussianMixture(TorchGaussianMixture):
                     "Cholesky decomposition failed even with covariance regularization = 1. The matrix may be singular."
                 ) from e
             else:
-                self.covariance_regularization *= 10
+                # Zero times 10 stays zero and would retry forever.
+                self.covariance_regularization = self.covariance_regularization * 10 or 1e-6
                 logger.warning(
                     f"Cholesky decomposition failed. Retrying with covariance regularization {self.covariance_regularization}."
                 )
