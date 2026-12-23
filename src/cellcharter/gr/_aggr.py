@@ -89,12 +89,13 @@ def _aggregate_neighbors(
 
     Xs = []
     for i in tqdm(range(0, max(nhood_layers) + 1), disable=disable_tqdm):
+        if i > 1:
+            # Advance through every hop, also those not requested: hop i is built from hop i - 1.
+            adj_hop, adj_visited = _hop(adj_hop, adj, adj_visited)
         if i in nhood_layers:
             if i == 0:
                 Xs.append(X)
             else:
-                if i > 1:
-                    adj_hop, adj_visited = _hop(adj_hop, adj, adj_visited)
                 adj_hop_norm = _normalize(adj_hop)
 
                 for agg in aggregations:
