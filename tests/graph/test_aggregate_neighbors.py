@@ -96,6 +96,22 @@ class TestAggregateNeighbors:
         np.testing.assert_array_equal(result.data, expected.data)
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_skipped_layers_match_shortest_path_rings(sparse):
+    # A line of cells: the neighbors at distance k of cell i are exactly the cells i - k and i + k.
+    n = 8
+    line = sps.diags([np.ones(n - 1), np.ones(n - 1)], [-1, 1], format="csr")
+    features = np.eye(n)  # one feature per cell, so each output column names the cell it came from
+    adata = AnnData(sps.csr_matrix(features) if sparse else features, obsp={"spatial_connectivities": line})
+
+    out = aggregate_neighbors(adata, n_layers=[0, 1, 3], copy=True)
+    out = out.toarray() if sps.issparse(out) else out
+
+    distance = np.abs(np.subtract.outer(np.arange(n), np.arange(n)))
+    for block, layer in enumerate([0, 1, 3]):
+        np.testing.assert_array_equal(out[:, block * n : (block + 1) * n] > 0, distance == layer)
+
+
 def _setdiag_lil(array, value):
     """Reference: the LIL implementation of `_setdiag` up to cellcharter 0.3.9."""
     if isinstance(array, sps.csr_matrix):

@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning][].
 
 ## [Unreleased]
 
+### Fixed
+
+- `cc.gr.aggregate_neighbors` with a list of layers that skips one, such as `n_layers=[0, 1, 3]`, now aggregates the requested layer. The 3-hop block previously contained the 2-hop neighbors.
+
 ## [0.4.0] - 2026-12-14
 
 ### Changed
