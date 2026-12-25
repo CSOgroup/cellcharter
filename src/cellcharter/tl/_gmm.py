@@ -140,7 +140,7 @@ class GaussianMixture(TorchGaussianMixture):
             return self._fit(data)
         return self._seeded_fit(data)
 
-    def _seeded_fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
+    def _run_seeded(self, fn):
         seed = self.random_state
         if isinstance(seed, np.random.RandomState):
             seed = int(seed.randint(np.iinfo(np.int32).max))
@@ -170,27 +170,70 @@ class GaussianMixture(TorchGaussianMixture):
                         torch.cuda.manual_seed(seed)
                 if use_mps:
                     torch.mps.manual_seed(seed)
-                return self._fit(data)
+                return fn()
         finally:
             random.setstate(python_state)
             np.random.set_state(numpy_state)
             if mps_state is not None:
                 torch.mps.set_rng_state(mps_state)
 
-    def _fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
+    def _seeded_fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
+        return self._run_seeded(lambda: self._fit(data))
+
+    def _fit_with_retry(self, fn):
         try:
-            return super().fit(data)
+            return fn()
         except torch._C._LinAlgError as e:
             if self.covariance_regularization >= 1:
                 raise ValueError(
                     "Cholesky decomposition failed even with covariance regularization = 1. The matrix may be singular."
                 ) from e
             else:
-                self.covariance_regularization *= 10
+                # Zero times 10 stays zero and would retry forever.
+                self.covariance_regularization = self.covariance_regularization * 10 or 1e-6
                 logger.warning(
                     f"Cholesky decomposition failed. Retrying with covariance regularization {self.covariance_regularization}."
                 )
-                return self._fit(data)
+                return self._fit_with_retry(fn)
+
+    def _fit(self, data: TensorLike | PreparedData) -> GaussianMixture:
+        super_fit = super().fit
+        return self._fit_with_retry(lambda: super_fit(data))
+
+    def fit_predict(self, data: TensorLike | PreparedData) -> np.ndarray:
+        """
+        Fit the Gaussian mixture on the provided data and return the predicted component indices.
+
+        Reuses the final post-M-step likelihood pass inside ``torchgmm`` instead of running a separate
+        prediction pass over the dataset.
+
+        Parameters
+        ----------
+        data
+            The tabular data to fit on.
+
+        Returns
+        -------
+            A NumPy array of shape ``[num_datapoints]`` with the indices of the most likely components.
+        """
+        if sps.issparse(data):
+            raise ValueError(
+                "Sparse data is not supported. You may have forgotten to reduce the dimensionality of the data. Otherwise, please convert the data to a dense format."
+            )
+        if (
+            type(self).fit is not GaussianMixture.fit
+            or type(self).predict is not GaussianMixture.predict
+            or type(self).predict_proba is not TorchGaussianMixture.predict_proba
+        ):
+            return self.fit(data).predict(data)
+
+        def _run() -> np.ndarray:
+            labels = self._fit_with_retry(lambda: self._fit_with_runtime(data, return_labels=True))
+            return self.predict(data) if labels is None else labels.cpu().numpy()
+
+        if self.random_state is None:
+            return _run()
+        return self._run_seeded(_run)
 
     def predict(self, data: TensorLike | PreparedData) -> np.ndarray:
         """
